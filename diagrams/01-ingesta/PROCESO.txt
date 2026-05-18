@@ -1,15 +1,20 @@
 Documentación: Ingesta de datos
-Versión 1.4 · Alcance: solo archivos locales, sin BD ni URLs.
+Versión 1.5 · Alcance: solo archivos locales, sin BD ni URLs.
 Diagramas: DOCUMENTACION.md en esta carpeta.
 
+• Modos de entrada
+  – Subida (upload): CSV/Excel con tope 500 MB; lectura completa en pandas → DataFrame en memoria.
+  – CSV grande (ruta local): solo .csv; muestra con read_csv(nrows); validación de la columna de valores con lectura por chunks; modelado con cola de las últimas N observaciones (streaming). Ver docs/INGESTA_DATOS_PESADOS.md.
+
 • División de responsabilidades
-  – TSLib no lee archivos; la app lee con pandas y construye el DataFrame.
+  – TSLib no lee archivos; la app lee con pandas (y en modo grande, pandas por chunks vía chunked_ingestion).
   – TSLib expone sugerencias de columnas sobre el DataFrame: suggest_datetime_column y suggest_numeric_columns.
-  – El usuario confirma o cambia columnas en la UI; luego se extrae el vector y TSLib valida y modela.
+  – El usuario confirma o cambia columnas en la UI; luego se valida (vector en memoria o archivo completo por bloques) y se modela.
 
 • Límite de archivo
-  – App: rechazo si tamaño > 500 MB antes de read_csv / read_excel (config_limits.MAX_UPLOAD_FILE_BYTES).
-  – Formatos: CSV, Excel .xlsx / .xls.
+  – Modo subida: rechazo si tamaño > 500 MB antes de read_csv / read_excel (config_limits.MAX_UPLOAD_FILE_BYTES).
+  – Modo ruta local: sin ese tope en código; el límite práctico es tiempo de lectura y RAM para la ventana de modelado (N filas).
+  – Formatos upload: CSV, Excel .xlsx / .xls. Modo grande: solo CSV.
 
 • Valores faltantes (NaN) — serie completa en la app
   – La app **exige** columna de valores **sin NaN** (incl. tras convertir texto no numérico) para marcar validación correcta y lanzar exploración y modelado.
@@ -21,8 +26,9 @@ Diagramas: DOCUMENTACION.md en esta carpeta.
   – Little & Rubin (2019): no hay un % universal válido; el criterio de negocio y el mecanismo de ausencia importan.
 
 • Validación ↔ UI
-  – Al cambiar la selección de columnas (paso 0), la app llama `validate_data` automáticamente; devuelve `valid`, `messages` (issues traducidos), `warnings` (vacío en el servicio; heurísticas van en `quality_report` del validador), `quality_report` completo y `runtime_warnings` fusionados tras exploración si aplica.
-  – Con validación válida se calcula en el mismo ciclo la exploración (ACF/PACF). El botón **Siguiente** avanza cuando `data_validated` es verdadero; no hay acción separada «Validar datos» en la UI.
+  – Al cambiar la selección de columnas (paso 0), la app valida automáticamente: en subida llama `TSLibService.validate_data`; en CSV grande llama `validate_value_column_by_chunks` sobre toda la columna en disco.
+  – Exploración ACF/PACF: subida = serie de la muestra en memoria; CSV grande = muestra del escaneo (aproximación), no la serie completa.
+  – Con validación válida se calcula exploración en el mismo ciclo. **Siguiente** cuando `data_validated` es verdadero.
 
 • Datasets de prueba
   – Carpeta TT/sampler/ (CSV completos) para benchmarks y pruebas reproducibles.

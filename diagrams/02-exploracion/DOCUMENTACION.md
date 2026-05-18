@@ -1,6 +1,6 @@
 # Documentación: Exploración de datos
 
-Este paso **toma la serie ya validada** en carga (validación automática al fijar columnas), calcula estadísticas básicas y genera señales exploratorias (ACF/PACF y diagnósticos heurísticos del validador en `quality_report`) antes del modelado.
+Este paso **toma la serie ya validada** en carga (validación automática al fijar columnas), calcula estadísticas básicas y genera señales exploratorias (ACF/PACF y diagnósticos heurísticos del validador en `quality_report`) antes del modelado. Si la ingesta fue **CSV grande por ruta**, la exploración usa la **muestra del escaneo** (no la serie completa en disco); el modelado posterior usa la **cola** configurada en el paso de carga.
 
 En el flujo del asistente la columna de valores llega **completa** para continuar; el `DataValidator` sigue registrando longitud, infinitos y métricas de calidad. La app **modela sobre la serie tal cual** llega tras la validación (sin rellenar huecos en este paso).
 

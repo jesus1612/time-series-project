@@ -68,6 +68,35 @@ flowchart TB
 
 ---
 
+## Diagrama 1b — Modo CSV grande (ruta local + bloques)
+
+Segundo modo de entrada: el usuario indica la **ruta absoluta** a un `.csv` en la máquina donde corre el servidor Shiny; **no** pasa por el límite de 500 MB del *upload*. La **muestra** (cabecera del archivo) alimenta vista previa y selectores; la **validación dura** de la columna de valores recorre el archivo en **chunks** (`services/chunked_ingestion.py`). El **modelado** usa las **últimas N** observaciones leídas en streaming (no todo el archivo en RAM). Detalle: [docs/INGESTA_DATOS_PESADOS.md](../../docs/INGESTA_DATOS_PESADOS.md).
+
+```mermaid
+flowchart TB
+  subgraph USUARIO2["Usuario"]
+    R[Modo CSV grande y ruta absoluta]
+  end
+  subgraph UI2["App Shiny"]
+    S[Escanear: read_csv nrows muestra]
+    COL[Seleccionar columnas]
+    V[validate_value_column_by_chunks]
+    M[Modelado: cola últimas N filas streaming]
+  end
+  subgraph DISCO["Disco local"]
+    CSV[Archivo CSV]
+  end
+  R --> S
+  CSV --> S
+  S --> COL
+  COL --> V
+  CSV --> V
+  V -->|válido| M
+  CSV --> M
+```
+
+---
+
 ## Diagrama 2 — Política de faltantes y validación TSLib
 
 **Flujo en el asistente:** (1) se extrae el vector numérico y la app **exige cero NaN** para seguir; con datos completos, la proporción de faltantes vista por el validador es **0 %**. (2) Con ese vector, **`DataValidator.validate`** aplica longitud mínima, infinitos, métricas de calidad y, en **otros usos de TSLib**, el tamiz del **10 %** sobre vectores que aún pueden incluir NaN (p. ej. scripts). En el asistente, tras (1) el validador recibe un vector **completo** y evalúa **reglas de calidad y reglas duras** además del recuento de faltantes (que aquí queda en 0 %).
@@ -117,4 +146,4 @@ Si la serie tiene huecos, el usuario debe **completarla fuera de la app** (hoja 
 
 ---
 
-*Código: `tslib.preprocessing.constants`, `column_suggestions`; app: `config_limits.py`, `TSLibService`, `app.py`. Datasets de prueba completos: carpeta `sampler/` en la raíz del proyecto TT.*
+*Código: `tslib.preprocessing.constants`, `column_suggestions`; app: `config_limits.py`, `TSLibService`, `services/chunked_ingestion.py`, `app.py`. Documento de arquitectura pesada: `docs/INGESTA_DATOS_PESADOS.md`. Datasets de prueba: carpeta `sampler/` en la raíz del proyecto TT.*

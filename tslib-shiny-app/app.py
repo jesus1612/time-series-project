@@ -35,13 +35,18 @@ from features.benchmark.ui import render_benchmark_ui
 from features.benchmark.server import register_benchmark_server
 
 from services.tslib_service import TSLibService, run_with_recorded_warnings
+from services.chunked_ingestion import (
+    inspect_csv_path,
+    load_value_column_tail,
+    validate_value_column_by_chunks,
+)
 from services.evaluation_plots import (
     plot_residual_acf_plotly,
     plot_residual_hist_qq_plotly,
     plot_residuals_plotly,
     plot_standardized_residuals_plotly,
 )
-from config_limits import MAX_UPLOAD_FILE_BYTES
+from config_limits import HEAVY_LOCAL_FILE_MAX_BYTES, MAX_UPLOAD_FILE_BYTES
 from typing import Any, Dict, List, Optional, Tuple
 
 import plotly.graph_objects as go
@@ -75,6 +80,20 @@ def _as_forecast_array(d: Optional[Dict[str, Any]], key: str = "forecast") -> np
     if v is None:
         return np.array([], dtype=float)
     return np.asarray(v, dtype=float).ravel()
+
+
+def _sort_dataframe_by_date_column(
+    df: pd.DataFrame,
+    date_col: Optional[str],
+) -> pd.DataFrame:
+    """Chronological row order when a date column is selected; otherwise original order."""
+    if not date_col or date_col == "(Ninguna)" or date_col not in df.columns:
+        return df
+    out = df.copy()
+    out["_tslib_sort_dt"] = pd.to_datetime(out[date_col], errors="coerce")
+    return out.sort_values("_tslib_sort_dt", na_position="last").drop(
+        columns=["_tslib_sort_dt"]
+    )
 
 
 def _normalize_model_type(raw: Any) -> Optional[str]:
@@ -260,6 +279,12 @@ def server(input, output, session):
         "fb_horizon_fig": None,
         "fb_elbow_fig": None,
         "fb_summary_text": None,
+        # Large local CSV (chunked validation / tail modeling)
+        "data_source_mode": "upload",
+        "data_path": None,
+        "chunk_validation_report": None,
+        "heavy_modeling_rows": 50_000,
+        "last_modeling_value_vector": None,
     })
     uploaded_dataframe = reactive.Value(None)
     
@@ -268,6 +293,20 @@ def server(input, output, session):
     
     # Initialize TSLib service
     tslib_service = TSLibService()
+
+    def _historical_series_for_results_plots(state: dict, df: Optional[pd.DataFrame], value_col: Optional[str]) -> np.ndarray:
+        """Use the same value vector as the last model fit (upload = full column; local_csv = tail window)."""
+        vec = state.get("last_modeling_value_vector")
+        if vec is not None:
+            return np.asarray(vec, dtype=float).ravel()
+        if df is None or value_col is None:
+            return np.array([], dtype=float)
+        dfw = _sort_dataframe_by_date_column(df, state.get("date_column"))
+        if pd.api.types.is_numeric_dtype(dfw[value_col]):
+            v = dfw[value_col].values
+        else:
+            v = tslib_service.convert_to_numeric(dfw, value_col).values
+        return np.asarray(v, dtype=float).ravel()
 
     # ARIMA comparison colors: lineal = verde, paralelo = rosa (aligned with métricas duales)
     _COL_ARIMA_LINEAL = "#00d4aa"
@@ -293,14 +332,12 @@ def server(input, output, session):
         value_col = state.get("value_column")
         forecast_results = state.get("forecast_results") or {}
         parallel_forecast_results = state.get("parallel_forecast_results") or {}
-        if not state.get("analysis_complete") or df is None or value_col is None:
+        if not state.get("analysis_complete") or value_col is None:
+            return _plotly_empty_fig("Ejecuta el análisis primero")
+        if state.get("last_modeling_value_vector") is None and df is None:
             return _plotly_empty_fig("Ejecuta el análisis primero")
 
-        if pd.api.types.is_numeric_dtype(df[value_col]):
-            historical = df[value_col].values
-        else:
-            historical = tslib_service.convert_to_numeric(df, value_col).values
-        historical = np.asarray(historical, dtype=float)
+        historical = _historical_series_for_results_plots(state, df, value_col)
 
         fc_lin = np.asarray(forecast_results.get("forecast", []), dtype=float).ravel()
         fc_par = np.asarray(parallel_forecast_results.get("forecast", []), dtype=float).ravel()
@@ -472,7 +509,18 @@ def server(input, output, session):
         state = app_state.get()
         
         if current_step == 0:
-            return render_upload_ui()
+            try:
+                inp_mode = input.data_source_mode()
+            except Exception:
+                inp_mode = None
+            stored_mode = state.get("data_source_mode", "upload")
+            if inp_mode in ("upload", "local_csv"):
+                mode_sel = inp_mode
+            elif stored_mode in ("upload", "local_csv"):
+                mode_sel = stored_mode
+            else:
+                mode_sel = "upload"
+            return render_upload_ui(selected_data_source_mode=mode_sel)
         elif current_step == 1:
             return render_visualization_ui()
         elif current_step == 2:
@@ -490,6 +538,19 @@ def server(input, output, session):
     def upload_area_ui():
         """Render upload area only when no data is loaded"""
         state = app_state.get()
+        try:
+            mode = input.data_source_mode()
+        except Exception:
+            mode = state.get("data_source_mode", "upload")
+        if mode == "local_csv":
+            return ui.div(
+                ui.tags.p(
+                    "En modo CSV grande usa el selector de archivo debajo o la ruta manual; "
+                    "esta zona es solo para el modo «Subir archivo».",
+                    class_="text-muted",
+                ),
+                class_="mt-2",
+            )
         if state.get("data_loaded"):
             return ui.div()
         
@@ -502,6 +563,62 @@ def server(input, output, session):
                 ui.tags.p("Formatos soportados CSV, Excel (.xlsx, .xls)", class_="text-muted"),
                 class_="mt-2"
             )
+        )
+
+    @render.ui
+    def heavy_local_path_ui():
+        """Path + scan controls for large local CSV mode."""
+        try:
+            mode = input.data_source_mode()
+        except Exception:
+            mode = "upload"
+        if mode != "local_csv":
+            return ui.div()
+        state = app_state.get()
+        n_tail = int(state.get("heavy_modeling_rows", 50_000))
+        lim_gb = HEAVY_LOCAL_FILE_MAX_BYTES / (1024 * 1024 * 1024)
+        return ui.div(
+            ui.tags.h5("CSV en disco (este equipo)", class_="mt-3"),
+            ui.tags.p(
+                "Puedes elegir el archivo con el Finder (abre el diálogo del sistema). "
+                "Eso copia el archivo al temporal del servidor; para CSV muy grandes sin copia extra, "
+                "usa la ruta absoluta manual y «Escanear CSV».",
+                class_="text-muted small mb-2",
+            ),
+            create_form_group(
+                label="Seleccionar archivo .csv",
+                control=create_file_upload_area(
+                    input_id="heavy_local_file",
+                    accept=".csv",
+                ),
+                help_text=(
+                    f"Misma máquina que ejecuta Shiny. Tamaño máximo en este modo: ~{lim_gb:.0f} GB "
+                    "(copia vía navegador)."
+                ),
+            ),
+            create_form_group(
+                label="O bien: ruta absoluta al archivo .csv",
+                control=ui.input_text(
+                    "heavy_local_path",
+                    "",
+                    value="",
+                    placeholder="/Users/tu_usuario/datos/serie_grande.csv",
+                ),
+                help_text="Sin copia por navegador; el proceso lee directamente desde disco.",
+            ),
+            create_form_group(
+                label="Filas para modelado (cola de la serie)",
+                control=ui.input_numeric(
+                    "heavy_modeling_rows",
+                    "",
+                    value=n_tail,
+                    min=1000,
+                    max=5_000_000,
+                ),
+                help_text="Tras validar, el ajuste usa solo las últimas N observaciones numéricas de la columna de valores.",
+            ),
+            ui.input_action_button("heavy_scan_csv", "Escanear CSV", class_="btn btn-secondary"),
+            class_="mb-2",
         )
     
     @render.ui
@@ -525,14 +642,29 @@ def server(input, output, session):
         file_size_kb = None
         if file_info and file_info.get("size") is not None:
             file_size_kb = f"{file_info['size'] / 1024:.1f} KB"
+        row_display = file_info.get("row_count_display")
+        if row_display is None:
+            row_display = str(file_info.get("rows", "0"))
         
         return ui.div(
+            (
+                ui.div(
+                    ui.tags.span(
+                        "Fuente: CSV local (muestra + validación por bloques)"
+                        if state.get("data_source_mode") == "local_csv"
+                        else "Fuente: archivo subido",
+                        class_="badge bg-secondary mb-2",
+                    )
+                )
+                if state.get("data_loaded")
+                else ui.div()
+            ),
             ui.div(
                 # Summary cards aligned at the same level
                 create_metric_card(
-                    f"{file_info.get('rows', '0')}", 
-                    "Filas", 
-                    "🧾"
+                    row_display,
+                    "Filas",
+                    "🧾",
                 ),
                 create_metric_card(
                     f"{file_info.get('columns', '0')}", 
@@ -650,8 +782,13 @@ def server(input, output, session):
             ui.tags.h5("Configuración de columnas:", class_="mt-4"),
             ui.tags.p(
                 "Al tener archivo cargado y ambas columnas elegidas (fecha puede ser «Ninguna»), "
-                "se valida la serie con TSLib al cambiar los selectores. Si es correcta, usa «Siguiente» "
-                "para ir a Exploración.",
+                "se valida la serie al cambiar los selectores. Si es correcta, usa «Siguiente» "
+                "para ir a Exploración. "
+                + (
+                    "En modo CSV grande la validación de la columna de valores recorre todo el archivo por bloques."
+                    if state.get("data_source_mode") == "local_csv"
+                    else "Con archivo subido, TSLib valida el vector completo en memoria."
+                ),
                 class_="text-muted small",
             ),
             ui.div(
@@ -729,12 +866,14 @@ def server(input, output, session):
             ax.set_ylim(0, 1)
             ax.axis('off')
             return fig
+
+        plot_df = _sort_dataframe_by_date_column(df, date_col)
         
         # Convert to numeric if needed
-        if pd.api.types.is_numeric_dtype(df[value_col]):
-            y_values = df[value_col]
+        if pd.api.types.is_numeric_dtype(plot_df[value_col]):
+            y_values = plot_df[value_col]
         else:
-            y_values = tslib_service.convert_to_numeric(df, value_col)
+            y_values = tslib_service.convert_to_numeric(plot_df, value_col)
         
         # Handle missing values for plotting (forward fill)
         y_values_plot = y_values.copy()
@@ -749,8 +888,8 @@ def server(input, output, session):
         
         fig, ax = plt.subplots(figsize=(10, 4))
         
-        if date_col and date_col != "(Ninguna)" and date_col in df.columns:
-            x = pd.to_datetime(df[date_col], errors='coerce')
+        if date_col and date_col != "(Ninguna)" and date_col in plot_df.columns:
+            x = pd.to_datetime(plot_df[date_col], errors='coerce')
             ax.plot(x, y_values_plot, linewidth=1.5, color='#00d4aa')
             ax.set_xlabel('Fecha')
         else:
@@ -1441,14 +1580,10 @@ def server(input, output, session):
         ):
             return _figure_arima_lineal_vs_paralelo_plotly()
 
-        if not forecast_results or df is None:
+        if not forecast_results or (df is None and state.get("last_modeling_value_vector") is None):
             return _plotly_empty_fig("No hay pronóstico disponible")
 
-        if pd.api.types.is_numeric_dtype(df[value_col]):
-            historical = df[value_col].values
-        else:
-            historical = tslib_service.convert_to_numeric(df, value_col).values
-        historical = np.asarray(historical, dtype=float)
+        historical = _historical_series_for_results_plots(state, df, value_col)
 
         forecast = np.asarray(forecast_results.get("forecast", []), dtype=float).ravel()
         lower = forecast_results.get("lower_bound")
@@ -1851,13 +1986,10 @@ def server(input, output, session):
         value_col = state.get("value_column")
         parallel_forecast_results = state.get("parallel_forecast_results")
 
-        if not parallel_forecast_results or df is None:
+        if not parallel_forecast_results or (df is None and state.get("last_modeling_value_vector") is None):
             return _plotly_empty_fig("No hay pronóstico paralelo disponible")
 
-        if pd.api.types.is_numeric_dtype(df[value_col]):
-            historical = df[value_col].values
-        else:
-            historical = tslib_service.convert_to_numeric(df, value_col).values
+        historical = _historical_series_for_results_plots(state, df, value_col)
         if np.any(np.isnan(historical)):
             mask = np.isnan(historical)
             indices = np.arange(len(historical))
@@ -1960,6 +2092,9 @@ def server(input, output, session):
             new_state = app_state.get().copy()
             new_state["data_loaded"] = False
             new_state["uploaded_data"] = None
+            new_state["data_path"] = None
+            new_state["chunk_validation_report"] = None
+            new_state["last_modeling_value_vector"] = None
             new_state["current_step"] = 0
             new_state["data_validated"] = False
             new_state["validation_report"] = {}
@@ -2012,11 +2147,15 @@ def server(input, output, session):
         
         new_state = app_state.get().copy()
         new_state["data_loaded"] = not df.empty
+        new_state["data_source_mode"] = "upload"
+        new_state["data_path"] = None
+        new_state["chunk_validation_report"] = None
+        new_state["last_modeling_value_vector"] = None
         new_state["uploaded_data"] = {
             "filename": file_name,
             "size": file_size,
             "rows": int(df.shape[0]),
-            "columns": int(df.shape[1])
+            "columns": int(df.shape[1]),
         }
         # New file: restart wizard at upload step and clear downstream state
         new_state["current_step"] = 0
@@ -2025,6 +2164,139 @@ def server(input, output, session):
         new_state["exploratory_analysis"] = None
         new_state["analysis_complete"] = False
         stepper.current_step = 0
+        app_state.set(new_state)
+
+    @reactive.effect
+    @reactive.event(input.data_source_mode)
+    def handle_data_source_mode_change():
+        """Reset load state when switching between upload and local CSV mode."""
+        try:
+            mode = input.data_source_mode()
+        except Exception:
+            return
+        new_state = app_state.get().copy()
+        if new_state.get("data_source_mode") == mode:
+            return
+        uploaded_dataframe.set(None)
+        new_state["data_source_mode"] = mode
+        new_state["data_loaded"] = False
+        new_state["data_path"] = None
+        new_state["chunk_validation_report"] = None
+        new_state["data_validated"] = False
+        new_state["validation_report"] = {}
+        new_state["exploratory_analysis"] = None
+        new_state["analysis_complete"] = False
+        new_state["uploaded_data"] = None
+        new_state["last_modeling_value_vector"] = None
+        app_state.set(new_state)
+
+    def _apply_heavy_csv_sample(raw_path: str) -> None:
+        """Shared path for manual scan and browser-picked temp CSV (local_csv mode)."""
+        try:
+            n_tail = int(input.heavy_modeling_rows())
+        except Exception:
+            n_tail = 50_000
+        n_tail = max(1000, min(n_tail, 5_000_000))
+        try:
+            info = inspect_csv_path(raw_path)
+        except Exception as exc:
+            ui.notification_show(
+                f"No se pudo leer el CSV: {exc}",
+                type="error",
+                duration=8,
+            )
+            return
+        sample_df = info["sample_df"]
+        uploaded_dataframe.set(sample_df)
+        new_state = app_state.get().copy()
+        new_state["data_loaded"] = not sample_df.empty
+        new_state["data_source_mode"] = "local_csv"
+        new_state["data_path"] = info["path"]
+        new_state["heavy_modeling_rows"] = n_tail
+        new_state["chunk_validation_report"] = None
+        new_state["uploaded_data"] = {
+            "filename": Path(info["path"]).name,
+            "size": info["file_size_bytes"],
+            "rows": int(sample_df.shape[0]),
+            "row_count_display": f"{int(sample_df.shape[0])} (muestra)",
+            "columns": int(sample_df.shape[1]),
+        }
+        new_state["current_step"] = 0
+        new_state["data_validated"] = False
+        new_state["validation_report"] = {}
+        new_state["exploratory_analysis"] = None
+        new_state["analysis_complete"] = False
+        new_state["last_modeling_value_vector"] = None
+        stepper.current_step = 0
+        app_state.set(new_state)
+        ui.notification_show(
+            "Muestra cargada. Elige columnas; la validación recorrerá el archivo completo por bloques.",
+            type="message",
+            duration=5,
+        )
+
+    @reactive.effect
+    @reactive.event(input.heavy_local_file)
+    def handle_heavy_local_file():
+        """Browser/Finder-picked CSV copied to server temp; same scan as manual path."""
+        try:
+            mode = input.data_source_mode()
+        except Exception:
+            return
+        if mode != "local_csv":
+            return
+        file_info = input.heavy_local_file()
+        if not file_info:
+            return
+        meta = file_info[0]
+        temp_path = meta.get("datapath")
+        file_size = meta.get("size")
+        if not temp_path:
+            return
+        if file_size is not None and file_size > HEAVY_LOCAL_FILE_MAX_BYTES:
+            lim_gb = HEAVY_LOCAL_FILE_MAX_BYTES / (1024 * 1024 * 1024)
+            ui.notification_show(
+                f"El archivo supera ~{lim_gb:.0f} GB en modo selección por navegador. "
+                "Usa la ruta absoluta y «Escanear CSV» para leer directo desde disco.",
+                type="error",
+                duration=10,
+            )
+            return
+        _apply_heavy_csv_sample(temp_path)
+
+    @reactive.effect
+    @reactive.event(input.heavy_scan_csv)
+    def handle_heavy_scan_csv():
+        """Load head sample from a large local CSV path (full scan happens on column validation)."""
+        try:
+            mode = input.data_source_mode()
+        except Exception:
+            return
+        if mode != "local_csv":
+            return
+        raw_path = (input.heavy_local_path() or "").strip()
+        if not raw_path:
+            ui.notification_show(
+                "Selecciona un .csv arriba o escribe la ruta absoluta y vuelve a escanear.",
+                type="warning",
+                duration=4,
+            )
+            return
+        _apply_heavy_csv_sample(raw_path)
+
+    @reactive.effect
+    @reactive.event(input.heavy_modeling_rows)
+    def handle_heavy_modeling_rows_change():
+        """Persist tail window size for local CSV modeling."""
+        if not hasattr(input, "heavy_modeling_rows"):
+            return
+        try:
+            n = int(input.heavy_modeling_rows())
+        except Exception:
+            return
+        n = max(1000, min(n, 5_000_000))
+        new_state = app_state.get().copy()
+        new_state["heavy_modeling_rows"] = n
         app_state.set(new_state)
 
     def _run_auto_validate_and_maybe_advance(
@@ -2036,30 +2308,69 @@ def server(input, output, session):
         if not value_col or date_col is None:
             return
 
+        df = _sort_dataframe_by_date_column(df, date_col)
+
         with reactive.isolate():
             base = app_state.get().copy()
             if base.get("current_step", 0) != 0:
                 return
 
+        mode = base.get("data_source_mode", "upload")
+        path = base.get("data_path")
+        chunk_summary: Optional[Dict[str, Any]] = None
+
         try:
-            validation_result, w_val = run_with_recorded_warnings(
-                lambda: tslib_service.validate_data(df, value_col)
-            )
             exploratory = None
             w_exp: list[str] = []
-            if validation_result.get("valid"):
-                if pd.api.types.is_numeric_dtype(df[value_col]):
-                    data = df[value_col].values
-                else:
-                    data = tslib_service.convert_to_numeric(df, value_col).values
-                exploratory, w_exp = run_with_recorded_warnings(
-                    lambda: tslib_service.get_exploratory_analysis(
-                        data,
-                        validation_report=validation_result.get("quality_report", {}),
+
+            if mode == "local_csv" and path:
+                cr, w_val = run_with_recorded_warnings(
+                    lambda: validate_value_column_by_chunks(path, value_col)
+                )
+                chunk_summary = cr.get("chunk_summary")
+                validation_result = {
+                    "valid": bool(cr.get("valid", False)),
+                    "messages": list(cr.get("messages", [])),
+                    "warnings": list(cr.get("warnings", [])),
+                    "quality_report": cr.get("quality_report") or {},
+                    "length": int(cr.get("length", 0)),
+                    "runtime_warnings": list(cr.get("runtime_warnings", [])),
+                }
+                if validation_result.get("valid"):
+                    if pd.api.types.is_numeric_dtype(df[value_col]):
+                        data = df[value_col].values
+                    else:
+                        data = tslib_service.convert_to_numeric(df, value_col).values
+                    exploratory, w_exp = run_with_recorded_warnings(
+                        lambda: tslib_service.get_exploratory_analysis(
+                            data,
+                            validation_report=validation_result.get("quality_report", {}),
+                        )
+                    )
+                rw = list(
+                    dict.fromkeys(
+                        (validation_result.get("runtime_warnings") or []) + w_val + w_exp
                     )
                 )
-            rw = list(dict.fromkeys(w_val + w_exp))
-            validation_result = {**validation_result, "runtime_warnings": rw}
+                validation_result["runtime_warnings"] = rw
+            else:
+                validation_result, w_val = run_with_recorded_warnings(
+                    lambda: tslib_service.validate_data(df, value_col)
+                )
+                w_exp = []
+                if validation_result.get("valid"):
+                    if pd.api.types.is_numeric_dtype(df[value_col]):
+                        data = df[value_col].values
+                    else:
+                        data = tslib_service.convert_to_numeric(df, value_col).values
+                    exploratory, w_exp = run_with_recorded_warnings(
+                        lambda: tslib_service.get_exploratory_analysis(
+                            data,
+                            validation_report=validation_result.get("quality_report", {}),
+                        )
+                    )
+                rw = list(dict.fromkeys(w_val + w_exp))
+                validation_result = {**validation_result, "runtime_warnings": rw}
         except Exception as e:
             ui.notification_show(
                 f"Error en validación: {str(e)}",
@@ -2074,6 +2385,16 @@ def server(input, output, session):
         new_state["data_validated"] = bool(validation_result["valid"])
         new_state["validation_report"] = validation_result
         new_state["exploratory_analysis"] = exploratory
+        if mode == "local_csv" and path:
+            new_state["chunk_validation_report"] = chunk_summary
+            ud = dict(new_state.get("uploaded_data") or {})
+            ln = int(validation_result.get("length") or 0)
+            if ln > 0:
+                ud["rows"] = ln
+                ud["row_count_display"] = f"{ln} (archivo completo)"
+            new_state["uploaded_data"] = ud
+        else:
+            new_state["chunk_validation_report"] = None
         app_state.set(new_state)
 
     @reactive.effect
@@ -2204,11 +2525,27 @@ def server(input, output, session):
             validation_bundle = state.get("validation_report") or {}
             quality_report = validation_bundle.get("quality_report") or {}
 
-            # Get data and convert to numeric if needed
-            if pd.api.types.is_numeric_dtype(df[value_col]):
-                data = df[value_col].values
+            # Get data: upload = full column in memory; local_csv = streaming tail from disk
+            if state.get("data_source_mode") == "local_csv" and state.get("data_path"):
+                n_tail = int(state.get("heavy_modeling_rows") or 50_000)
+                data = load_value_column_tail(
+                    state["data_path"],
+                    value_col,
+                    tail_max=n_tail,
+                )
+                if data.size == 0:
+                    raise ValueError(
+                        "No hay valores numéricos finitos en la cola del CSV para la columna seleccionada."
+                    )
             else:
-                data = tslib_service.convert_to_numeric(df, value_col).values
+                df_fit = _sort_dataframe_by_date_column(df, state.get("date_column"))
+                if pd.api.types.is_numeric_dtype(df_fit[value_col]):
+                    data = df_fit[value_col].values
+                else:
+                    data = tslib_service.convert_to_numeric(df_fit, value_col).values
+
+            data = np.asarray(data, dtype=float).ravel()
+            modeling_vector_for_ui = data.copy()
 
             # Get model parameters
             auto_select = input.auto_select() if hasattr(input, 'auto_select') else True
@@ -2241,6 +2578,10 @@ def server(input, output, session):
                 "Iniciando análisis...",
                 f"Modelo seleccionado: {model_type}",
             ]
+            if state.get("data_source_mode") == "local_csv" and state.get("data_path"):
+                exec_log.append(
+                    f"CSV grande: modelado con las últimas {len(data)} observaciones (cola de «{value_col}»)."
+                )
             if model_type == "ARIMA":
                 exec_log.append(
                     "Secuencia ARIMA: paralelo Spark (workflow 11 pasos) → lineal statsmodels (mismo orden cuando Spark OK)."
@@ -2736,6 +3077,7 @@ def server(input, output, session):
                 "time_statsmodels_fit_s": time_statsmodels_fit_s,
                 "spark_timing": spark_timing_meta,
             }
+            new_state["last_modeling_value_vector"] = modeling_vector_for_ui
             new_state["analysis_complete"] = True
             for msg in runtime_msgs:
                 new_state["execution_log"].append(f"⚠ Aviso: {msg}")
