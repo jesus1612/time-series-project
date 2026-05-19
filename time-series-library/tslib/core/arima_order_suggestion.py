@@ -144,3 +144,82 @@ def suggest_p_q_orders(
 
 # Backward-compatible name from methodology roadmap
 suggest_arima_orders_from_acf_pacf = suggest_p_q_orders
+
+
+def suggest_seasonal_p_q_orders(
+    y: np.ndarray,
+    d: int,
+    D: int,
+    m: int,
+    *,
+    alpha: float = 0.05,
+    min_order: int = 0,
+    max_P_bound: Optional[int] = None,
+    max_Q_bound: Optional[int] = None,
+) -> Tuple[int, int, Dict[str, Any]]:
+    """
+  Suggest seasonal AR/MA ceilings from ACF/PACF at lags m, 2m, 3m (Box–Jenkins style).
+
+  Applied on the series after regular *d* and seasonal *D* differences.
+  """
+    yd = apply_differencing(y, d)
+    period = max(1, int(m))
+    for _ in range(max(0, int(D))):
+        if len(yd) <= period:
+            break
+        yd = yd[period:] - yd[:-period]
+
+    n = len(yd)
+    z = float(stats.norm.ppf(1 - alpha / 2))
+    if n < 2 * period + 5:
+        mp = max(min_order, 0)
+        mq = max(min_order, 0)
+        if max_P_bound is not None:
+            mp = min(mp, int(max_P_bound))
+        if max_Q_bound is not None:
+            mq = min(mq, int(max_Q_bound))
+        return mp, mq, {"note": "short_series_seasonal", "n_after_diff": n}
+
+    ml = min(max(3 * period, period + 2), n - 1, 3 * period)
+    acf_calc = ACFCalculator(max_lags=ml)
+    _, acf = acf_calc.calculate(yd)
+    _, pacf = PACFCalculator(max_lags=ml).calculate(yd)
+    se_pacf = z / np.sqrt(float(n))
+
+    seasonal_lags = [period, 2 * period, 3 * period]
+    sig_acf: list[int] = []
+    sig_pacf: list[int] = []
+    for k in seasonal_lags:
+        if k < len(acf) and abs(acf[k]) > _bartlett_acf_threshold(acf, n, k, z):
+            sig_acf.append(k)
+        if k < len(pacf) and abs(pacf[k]) > se_pacf:
+            sig_pacf.append(k)
+
+    max_P_raw = max((k // period for k in sig_pacf), default=min_order)
+    max_Q_raw = max((k // period for k in sig_acf), default=min_order)
+    structural = max(1, n // (4 * period))
+    if max_P_bound is not None:
+        structural = min(structural, int(max_P_bound))
+    else:
+        structural = min(structural, 2)
+    if max_Q_bound is not None:
+        structural_q = min(structural, int(max_Q_bound))
+    else:
+        structural_q = min(structural, 2)
+
+    mP = int(min(max(max_P_raw, min_order), structural))
+    mQ = int(min(max(max_Q_raw, min_order), structural_q))
+    if max_P_bound is not None:
+        mP = min(mP, int(max_P_bound))
+    if max_Q_bound is not None:
+        mQ = min(mQ, int(max_Q_bound))
+
+    meta: Dict[str, Any] = {
+        "seasonal_period": period,
+        "n_after_diff": n,
+        "seasonal_lags_checked": seasonal_lags,
+        "significant_acf_at_seasonal": sig_acf,
+        "significant_pacf_at_seasonal": sig_pacf,
+        "alpha": alpha,
+    }
+    return mP, mQ, meta

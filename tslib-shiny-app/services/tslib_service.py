@@ -10,7 +10,7 @@ import base64
 import logging
 
 # Import TSLib components (ARIMA lineal en la app usa statsmodels, no ARIMAModel)
-from tslib import ARModel, MAModel, ARMAModel
+from tslib import ARModel, MAModel, ARMAModel, SARIMAModel
 from tslib.preprocessing.validation import DataValidator
 from tslib.preprocessing import suggest_datetime_column, suggest_numeric_columns
 
@@ -186,6 +186,7 @@ def _require_complete_numeric_series(data: np.ndarray) -> np.ndarray:
 
 
 PARALLEL_ARIMA_AVAILABLE = False
+PARALLEL_SARIMA_AVAILABLE = False
 PARALLEL_AR_AVAILABLE = False
 PARALLEL_MA_AVAILABLE = False
 PARALLEL_ARMA_AVAILABLE = False
@@ -193,6 +194,7 @@ SPARK_GENERIC_AVAILABLE = False
 SPARK_CHECKED = False
 SPARK_AVAILABLE = False
 ParallelARIMAWorkflow = None
+ParallelSARIMAWorkflow = None
 ParallelARWorkflow = None
 ParallelMAWorkflow = None
 ParallelARMAWorkflow = None
@@ -201,6 +203,7 @@ GenericParallelProcessor = None
 try:
     from tslib.spark import (
         ParallelARIMAWorkflow,
+        ParallelSARIMAWorkflow,
         ParallelARWorkflow,
         ParallelMAWorkflow,
         ParallelARMAWorkflow,
@@ -210,6 +213,7 @@ try:
     
     SPARK_AVAILABLE = check_spark_availability()
     PARALLEL_ARIMA_AVAILABLE = SPARK_AVAILABLE
+    PARALLEL_SARIMA_AVAILABLE = SPARK_AVAILABLE
     PARALLEL_AR_AVAILABLE = SPARK_AVAILABLE
     PARALLEL_MA_AVAILABLE = SPARK_AVAILABLE
     PARALLEL_ARMA_AVAILABLE = SPARK_AVAILABLE
@@ -218,7 +222,7 @@ try:
     
     if PARALLEL_ARIMA_AVAILABLE:
         logger.info(
-            "ParallelARIMAWorkflow / ParallelARWorkflow / ParallelMAWorkflow / ParallelARMAWorkflow imported and Spark is available"
+            "Parallel ARIMA/SARIMA/AR/MA/ARMA workflows imported and Spark is available"
         )
     else:
         logger.warning("Parallel workflows imported but Spark is not available")
@@ -229,12 +233,14 @@ except ImportError as e:
         "Parallel ARIMA/AR/MA/ARMA models will not be available. Make sure Spark is configured."
     )
     PARALLEL_ARIMA_AVAILABLE = False
+    PARALLEL_SARIMA_AVAILABLE = False
     PARALLEL_AR_AVAILABLE = False
     PARALLEL_MA_AVAILABLE = False
     PARALLEL_ARMA_AVAILABLE = False
 except Exception as e:
     logger.warning(f"Error checking Spark availability: {str(e)}")
     PARALLEL_ARIMA_AVAILABLE = False
+    PARALLEL_SARIMA_AVAILABLE = False
     PARALLEL_AR_AVAILABLE = False
     PARALLEL_MA_AVAILABLE = False
     PARALLEL_ARMA_AVAILABLE = False
@@ -474,7 +480,7 @@ class TSLibService:
                 "available": True,
                 "message": (
                     f"Spark paralelo disponible para {mt}."
-                    if mt in ["AR", "MA", "ARMA", "ARIMA"]
+                    if mt in ["AR", "MA", "ARMA", "ARIMA", "SARIMA"]
                     else "Spark paralelo disponible."
                 ),
             }
@@ -482,7 +488,7 @@ class TSLibService:
             "available": False,
             "message": (
                 f"Spark paralelo no disponible para {mt}. Solo se ejecutará ruta lineal."
-                if mt in ["AR", "MA", "ARMA", "ARIMA"]
+                if mt in ["AR", "MA", "ARMA", "ARIMA", "SARIMA"]
                 else "Spark paralelo no disponible. Solo se ejecutará ruta lineal."
             ),
         }
@@ -640,6 +646,15 @@ class TSLibService:
                     data_clean,
                     (int(order[0]), int(order[1]), int(order[2])),
                 )
+            elif model_type == 'SARIMA':
+                m = int(order[6]) if order is not None and len(order) >= 7 else 12
+                model = SARIMAModel(
+                    order=order if not auto_select else None,
+                    seasonal_period=m,
+                    auto_select=auto_select,
+                    validation=True,
+                    **kwargs,
+                )
             else:
                 raise ValueError(f"Modelo no soportado: {model_type}")
             
@@ -716,6 +731,9 @@ class TSLibService:
                         metrics['order'] = f"({order[0]}, {order[1]})"
                     elif len(order) == 3:
                         metrics['order'] = f"({order[0]}, {order[1]}, {order[2]})"
+                    elif len(order) == 7:
+                        p, d, q, P, D, Q, m = order
+                        metrics['order'] = f"SARIMA({p},{d},{q})x({P},{D},{Q})_{m}"
                 else:
                     metrics['order'] = f"({order})"
             
@@ -963,6 +981,59 @@ class TSLibService:
         setattr(workflow, "backend_", "spark")
         return workflow
 
+    def fit_parallel_sarima(
+        self,
+        data: np.ndarray,
+        seasonal_period: int = 12,
+        verbose: bool = True,
+        validation_report: Optional[Dict[str, Any]] = None,
+        grid_mode: str = "auto_n",
+        manual_max_p: Optional[int] = None,
+        manual_max_q: Optional[int] = None,
+        manual_max_P: Optional[int] = None,
+        manual_max_Q: Optional[int] = None,
+    ) -> Any:
+        """Fit SARIMA via Spark ``ParallelSARIMAWorkflow``."""
+        if not PARALLEL_SARIMA_AVAILABLE or ParallelSARIMAWorkflow is None:
+            raise RuntimeError(
+                "Ruta paralela SARIMA no disponible: Spark no está configurado o no está activo."
+            )
+        data_clean = _require_complete_numeric_series(data)
+        wf_kw: Dict[str, Any] = {
+            "verbose": verbose,
+            "grid_mode": grid_mode,
+            "seasonal_period": int(seasonal_period),
+        }
+        if grid_mode == "manual":
+            wf_kw["manual_max_p"] = manual_max_p
+            wf_kw["manual_max_q"] = manual_max_q
+            wf_kw["manual_max_P"] = manual_max_P
+            wf_kw["manual_max_Q"] = manual_max_Q
+        workflow = ParallelSARIMAWorkflow(**wf_kw)
+        workflow.fit(data_clean)
+        setattr(workflow, "backend_", "spark")
+        return workflow
+
+    def fit_sarima_aligned_to_parallel_workflow(self, workflow: Any) -> SARIMAModel:
+        """TSLib SARIMA on ``working_data_`` with the order selected by the Spark workflow."""
+        wd = getattr(workflow, "working_data_", None)
+        order = getattr(workflow, "order_", None)
+        if wd is None or order is None or len(order) != 7:
+            raise ValueError(
+                "Parallel SARIMA workflow must be fitted with working_data_ and order_ (7-tuple)."
+            )
+        p, d, q, P, D, Q, m = [int(x) for x in order]
+        model = SARIMAModel(
+            order=(p, d, q, P, D, Q, m),
+            seasonal_period=m,
+            auto_select=False,
+            validation=False,
+            n_jobs=1,
+        )
+        y = _require_complete_numeric_series(np.asarray(wd, dtype=float))
+        model.fit(y)
+        return model
+
     def fit_parallel_ar(
         self,
         data: np.ndarray,
@@ -1060,6 +1131,17 @@ class TSLibService:
         if model_type == "ARIMA":
             workflow = self.fit_parallel_arima(
                 data=data_clean,
+                verbose=False,
+                validation_report=validation_report,
+            )
+            forecast = self.get_parallel_arima_forecast(workflow, steps=steps, return_conf_int=True)
+            return workflow, forecast
+
+        if model_type == "SARIMA":
+            m = int(order[6]) if order is not None and len(order) >= 7 else 12
+            workflow = self.fit_parallel_sarima(
+                data=data_clean,
+                seasonal_period=m,
                 verbose=False,
                 validation_report=validation_report,
             )
@@ -1316,11 +1398,40 @@ class TSLibService:
             logger.exception("Error extracting parallel ARIMA metrics: %s", e)
             return {"order": "ARIMA(1,1,1)"}
 
+    def get_parallel_sarima_metrics(self, workflow: Any) -> Dict[str, Any]:
+        """Extract metrics from parallel SARIMA workflow."""
+        try:
+            metrics: Dict[str, Any] = {}
+            if hasattr(workflow, "order_") and workflow.order_ is not None:
+                o = workflow.order_
+                if len(o) == 7:
+                    p, d, q, P, D, Q, m = o
+                    metrics["order"] = f"SARIMA({p},{d},{q})x({P},{D},{Q})_{m}"
+                else:
+                    metrics["order"] = f"SARIMA{o}"
+            else:
+                metrics["order"] = "SARIMA(1,1,1)x(1,1,1)_12"
+            if hasattr(workflow, "parameters_") and workflow.parameters_:
+                pp = workflow.parameters_
+                if isinstance(pp, dict):
+                    if pp.get("aic") is not None:
+                        metrics["aic"] = float(pp["aic"])
+                    if pp.get("bic") is not None:
+                        metrics["bic"] = float(pp["bic"])
+            if hasattr(workflow, "backend_"):
+                metrics["backend"] = workflow.backend_
+            return metrics
+        except Exception as e:
+            logger.exception("Error extracting parallel SARIMA metrics: %s", e)
+            return {"order": "SARIMA(1,1,1)x(1,1,1)_12"}
+
     def get_parallel_model_metrics(self, workflow: Any, model_type: str) -> Dict[str, Any]:
         """Metrics for Spark parallel workflows across all model types."""
         model_type = model_type.upper()
         if model_type == "ARIMA":
             return self.get_parallel_arima_metrics(workflow)
+        if model_type == "SARIMA":
+            return self.get_parallel_sarima_metrics(workflow)
         if model_type == "AR":
             return self.get_parallel_ar_metrics(workflow)
         if model_type == "MA":

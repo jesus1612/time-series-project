@@ -607,3 +607,127 @@ class AutoOrderSelector:
             'selection_results': self.arima_selector.selection_results
         }
 
+
+class SARIMAOrderSelector(OrderSelector):
+    """
+    SARIMA order selector: ADF/KPSS for *d* and *D*, ACF/PACF for (p,q) and seasonal (P,Q).
+    """
+
+    def __init__(
+        self,
+        max_ar: int = 3,
+        max_ma: int = 3,
+        max_d: int = 2,
+        max_P: int = 2,
+        max_Q: int = 2,
+        max_D: int = 1,
+        seasonal_period: int = 12,
+        criterion: str = "aic",
+        alpha: float = 0.05,
+    ):
+        super().__init__(max_order=max(max_ar, max_ma, max_P, max_Q), alpha=alpha)
+        self.max_ar = max_ar
+        self.max_ma = max_ma
+        self.max_d = max_d
+        self.max_P = max_P
+        self.max_Q = max_Q
+        self.max_D = max_D
+        self.seasonal_period = max(2, int(seasonal_period))
+        self.criterion = criterion
+        self.stationarity_analyzer = StationarityAnalyzer()
+        self.arma_selector = ARMAOrderSelector(max_ar, max_ma, criterion, alpha)
+
+    def select(self, data: np.ndarray, **kwargs) -> Tuple[int, int, int, int, int, int, int]:
+        from ..core.arima_order_suggestion import apply_differencing, suggest_p_q_orders, suggest_seasonal_p_q_orders
+
+        m = int(kwargs.get("seasonal_period", self.seasonal_period))
+        d = self._select_differencing_order(data)
+        y = apply_differencing(data, d)
+        D = self._select_seasonal_differencing_order(y, m)
+        mp, mq, meta_pq = suggest_p_q_orders(
+            data, d, alpha=self.alpha, max_p_bound=self.max_ar, max_q_bound=self.max_ma
+        )
+        mP, mQ, meta_seas = suggest_seasonal_p_q_orders(
+            data, d, D, m, alpha=self.alpha, max_P_bound=self.max_P, max_Q_bound=self.max_Q
+        )
+        best = self._grid_search(data, d, D, m, mp, mq, mP, mQ)
+        self._selection_results = {
+            "d": d,
+            "D": D,
+            "m": m,
+            "max_p": mp,
+            "max_q": mq,
+            "max_P": mP,
+            "max_Q": mQ,
+            "nonseasonal_acf_pacf": meta_pq,
+            "seasonal_acf_pacf": meta_seas,
+            "selected_order": best,
+        }
+        return best
+
+    def _grid_search(
+        self,
+        data: np.ndarray,
+        d: int,
+        D: int,
+        m: int,
+        max_p: int,
+        max_q: int,
+        max_P: int,
+        max_Q: int,
+    ) -> Tuple[int, int, int, int, int, int, int]:
+        from ..core.sarima import SARIMAProcess
+
+        best_criterion = np.inf
+        best_order = (1, d, 1, 0, D, 0, m)
+        for p in range(max_p + 1):
+            for q in range(max_q + 1):
+                for P in range(max_P + 1):
+                    for Q in range(max_Q + 1):
+                        if p == 0 and q == 0 and P == 0 and Q == 0:
+                            continue
+                        try:
+                            model = SARIMAProcess(
+                                ar_order=p,
+                                diff_order=d,
+                                ma_order=q,
+                                seasonal_ar_order=P,
+                                seasonal_diff_order=D,
+                                seasonal_ma_order=Q,
+                                seasonal_period=m,
+                                trend="c",
+                                n_jobs=1,
+                            )
+                            model.fit(data)
+                            fp = model._fitted_params
+                            val = fp.get(self.criterion, fp.get("aic", np.inf))
+                            if val < best_criterion:
+                                best_criterion = val
+                                best_order = (p, d, q, P, D, Q, m)
+                        except Exception:
+                            continue
+        return best_order
+
+    def _select_differencing_order(self, data: np.ndarray) -> int:
+        stationarity_results = self.stationarity_analyzer.analyze(data)
+        return min(int(stationarity_results["suggested_differencing_order"]), self.max_d)
+
+    def _select_seasonal_differencing_order(self, y: np.ndarray, m: int) -> int:
+        from ..core.sarima import apply_seasonal_differencing
+
+        current = 0
+        series = np.asarray(y, dtype=float)
+        while current <= self.max_D:
+            try:
+                ys = apply_seasonal_differencing(series, m, current)
+            except ValueError:
+                break
+            if len(ys) < 4:
+                break
+            adf = self.stationarity_analyzer.adf_test.test(ys)
+            kpss = self.stationarity_analyzer.kpss_test.test(ys)
+            if self.stationarity_analyzer._determine_stationarity(adf, kpss):
+                return current
+            current += 1
+        return min(self.max_D, current)
+

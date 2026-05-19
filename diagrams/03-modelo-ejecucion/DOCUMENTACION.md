@@ -1,6 +1,6 @@
 # Documentación: Modelo y ejecución
 
-Este paso configura el modelo, ajusta el pronóstico lineal y ejecuta además la ruta paralela para AR, MA, ARMA y ARIMA usando Spark.
+Este paso configura el modelo, ajusta el pronóstico lineal y ejecuta además la ruta paralela para AR, MA, ARMA, ARIMA y SARIMA usando Spark.
 
 Importar en [diagrams.net](https://app.diagrams.net/): **Insertar → Avanzado → Mermaid**.
 
@@ -89,9 +89,9 @@ La ruta genérica Spark usa `groupBy.applyInPandas` (API recomendada frente al `
 
 La UI muestra métricas de **diferencia entre pronósticos** lineal vs paralelo (p. ej. MAE |L−P|, RMSE entre vectores, escalar tipo MAPE*). Sirven para comparar **consistencia entre rutas**, no error frente a futuro real salvo que se incorpore hold-out en el asistente.
 
-Con **ARIMA** y ambas rutas: gráfico único de pronóstico (rosa lineal, verde paralelo), tabla comparativa y barras |L−P| por horizonte en Resultados.
+Con **ARIMA** o **SARIMA** y ambas rutas: gráfico único de pronóstico (rosa lineal, verde paralelo), tabla comparativa y barras |L−P| por horizonte en Resultados.
 
-La ruta paralela cubre AR, MA, ARMA y ARIMA sobre **Spark**; el ajuste **lineal** en esta pantalla puede usar `n_jobs` dentro de TSLib, pero el **paralelismo distribuido** de la corrida comparativa es el de Spark.
+La ruta paralela cubre AR, MA, ARMA, ARIMA y **SARIMA** (`ParallelSARIMAWorkflow`) sobre **Spark**. La ruta lineal de SARIMA usa el motor propio TSLib (`SARIMAModel`); ARIMA lineal sigue con statsmodels alineado al orden del workflow. El **paralelismo distribuido** de la corrida comparativa es el de Spark.
 
 ## Pestaña Benchmark (ARIMA)
 

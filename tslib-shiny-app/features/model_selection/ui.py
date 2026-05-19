@@ -11,6 +11,7 @@ _MODEL_CHOICES = {
     "MA": "MA - Media Móvil",
     "ARMA": "ARMA - Combinado",
     "ARIMA": "ARIMA - Integrado",
+    "SARIMA": "SARIMA - Estacional",
 }
 
 
@@ -26,7 +27,7 @@ def render_model_selection_ui(
     """
     sel = (
         selected_model_type
-        if selected_model_type in ("AR", "MA", "ARMA", "ARIMA")
+        if selected_model_type in ("AR", "MA", "ARMA", "ARIMA", "SARIMA")
         else "__none__"
     )
     

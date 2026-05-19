@@ -18,10 +18,11 @@
 7. [Modelo MA(q)](#7-modelo-maq)
 8. [Modelo ARMA(p,q)](#8-modelo-armap-q)
 9. [Modelo ARIMA(p,d,q)](#9-modelo-arimap-d-q)
-10. [Paralelización con Spark](#10-paralelización-con-spark)
-11. [Criterios de Información](#11-criterios-de-información)
-12. [Métricas de Pronóstico](#12-métricas-de-pronóstico)
-13. [Referencias](#13-referencias)
+10. [Modelo SARIMA(p,d,q)×(P,D,Q)_m](#10-modelo-sarimap-d-qp-d-q_m)
+11. [Paralelización con Spark](#11-paralelización-con-spark)
+12. [Criterios de Información](#12-criterios-de-información)
+13. [Métricas de Pronóstico](#13-métricas-de-pronóstico)
+14. [Referencias](#14-referencias)
 
 ---
 
@@ -395,7 +396,43 @@ Para d = 2:
 
 ---
 
-## 10. Paralelización con Spark
+## 10. Modelo SARIMA(p,d,q)×(P,D,Q)_m
+
+### Operadores estacionales
+
+Con periodo **m**:
+
+```
+Φ_P(B^m) = 1 − Φ_1 B^m − … − Φ_P B^{Pm}
+Θ_Q(B^m) = 1 + Θ_1 B^m + … + Θ_Q B^{Qm}
+```
+
+El modelo completo:
+
+```
+Φ_P(B^m) · φ_p(B) · (1−B)^d · (1−B^m)^D · y_t = Θ_Q(B^m) · θ_q(B) · ε_t
+```
+
+### Identificación adicional
+
+Tras fijar **d** (no estacional) y **D** (estacional) con ADF/KPSS:
+
+- ACF/PACF en rezagos **m, 2m, 3m** sugieren **P** y **Q**.
+- Rejilla acotada sobre `(p,q)` y `(P,Q)` con AIC/AICc (igual filosofía que ARIMA).
+
+### Residuos y diagnóstico
+
+Los residuos incluyen retardos en **t−km** además de **t−k**. El workflow paralelo aplica pruebas sobre la serie completa y sobre **subseries estacionales** (cada m pasos) para Ljung–Box y ACF estacional.
+
+### Reintegración del pronóstico
+
+Se invierte primero la diferenciación estacional **D**, luego la no estacional **d**, análogo a la sección ARIMA.
+
+**Implementación TSLib**: `SARIMAProcess` (`tslib/core/sarima.py`), `SARIMAOrderSelector`, `SARIMAModel`, `ParallelSARIMAWorkflow`. Ver [`docs/modelos/SARIMA.md`](modelos/SARIMA.md).
+
+---
+
+## 11. Paralelización con Spark
 
 ### Principio matemático
 
@@ -458,7 +495,7 @@ Paso 11 Consolidar resultados y generar reporte
 
 ---
 
-## 11. Criterios de Información
+## 12. Criterios de Información
 
 Se usan para comparar modelos con diferente número de parámetros k sobre una serie de longitud n.
 
@@ -475,7 +512,7 @@ El modelo preferido minimiza el criterio elegido. BIC penaliza más fuertemente 
 
 ---
 
-## 12. Métricas de Pronóstico
+## 13. Métricas de Pronóstico
 
 Dado el vector de valores reales `y` y pronósticos `ŷ`:
 
@@ -498,7 +535,7 @@ donde `{ψ_j}` son los coeficientes de la representación MA(∞) del proceso.
 
 ---
 
-## 13. Referencias
+## 14. Referencias
 
 - Box, G.E.P., Jenkins, G.M., Reinsel, G.C., & Ljung, G.M. (2015). *Time Series Analysis: Forecasting and Control* (5th ed.). Wiley.
 - Hamilton, J.D. (1994). *Time Series Analysis*. Princeton University Press.

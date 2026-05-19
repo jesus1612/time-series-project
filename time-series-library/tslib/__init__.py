@@ -16,7 +16,7 @@ __version__ = "0.1.0"
 __author__ = "Genaro Melgar"
 
 # Core imports
-from .models import ARModel, MAModel, ARMAModel, ARIMAModel
+from .models import ARModel, MAModel, ARMAModel, ARIMAModel, SARIMAModel
 
 # Utility imports
 from .utils.checks import check_spark_availability
@@ -26,6 +26,7 @@ __all__ = [
     "MAModel",
     "ARMAModel",
     "ARIMAModel",
+    "SARIMAModel",
     "check_spark_availability",
 ]
 

@@ -12,12 +12,14 @@ from .ar_model import ARModel
 from .ma_model import MAModel
 from .arma_model import ARMAModel
 from .arima_model import ARIMAModel
+from .sarima_model import SARIMAModel
 
 __all__ = [
     "ARModel",
     "MAModel",
     "ARMAModel",
     "ARIMAModel",
+    "SARIMAModel",
 ]
 
 

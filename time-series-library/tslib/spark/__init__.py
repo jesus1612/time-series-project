@@ -23,6 +23,7 @@ Parallel workflows:
     GenericParallelProcessor — AR, MA, ARMA, and ARIMA on many series (Pandas UDF)
     ParallelARIMAProcessor — ARIMA-focused fit+predict via Pandas UDF
     ParallelARIMAWorkflow  — full 11-step parallel batch ARIMA workflow
+    ParallelSARIMAWorkflow  — full parallel SARIMA workflow (seasonal extension)
     ParallelARWorkflow     — parallel classic AR(p) workflow (same methodology, q=0)
     ParallelMAWorkflow     — parallel classic MA(q) workflow (same methodology, p=0)
     ParallelARMAWorkflow   — parallel classic ARMA(p,q) on stationary data (d=0 in model)
@@ -45,6 +46,7 @@ from .ensure import DISTRIBUTED_REQUIRES_SPARK, ensure_spark_session
 if check_spark_availability():
     from .parallel_arima import fit_predict_arima_udf, ParallelARIMAProcessor
     from .parallel_arima_workflow import ParallelARIMAWorkflow
+    from .parallel_sarima_workflow import ParallelSARIMAWorkflow
     from .parallel_ar_workflow import ParallelARWorkflow
     from .parallel_ma_workflow import ParallelMAWorkflow
     from .parallel_arma_workflow import ParallelARMAWorkflow
@@ -70,6 +72,7 @@ if check_spark_availability():
         "fit_predict_arima_udf",
         "ParallelARIMAProcessor",
         "ParallelARIMAWorkflow",
+        "ParallelSARIMAWorkflow",
         "ParallelARWorkflow",
         "ParallelMAWorkflow",
         "ParallelARMAWorkflow",

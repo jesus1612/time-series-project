@@ -100,7 +100,7 @@ def _normalize_model_type(raw: Any) -> Optional[str]:
     """Map model_type input to a concrete model id or None (placeholder / unknown)."""
     if raw is None or raw == "" or raw == "__none__":
         return None
-    if raw in ("AR", "MA", "ARMA", "ARIMA"):
+    if raw in ("AR", "MA", "ARMA", "ARIMA", "SARIMA"):
         return raw
     return None
 
@@ -444,7 +444,7 @@ def server(input, output, session):
         except Exception:
             raw = None
         model_type = _effective_model_type_display(raw, state.get("model_type"))
-        if model_type not in ["AR", "MA", "ARMA", "ARIMA"]:
+        if model_type not in ["AR", "MA", "ARMA", "ARIMA", "SARIMA"]:
             return ui.div()
         status = tslib_service.get_spark_parallel_status(model_type=model_type)
         cls = "status-success" if status.get("available") else "status-warning"
@@ -1121,7 +1121,8 @@ def server(input, output, session):
             "AR": "Modelo Autoregresivo: El valor actual depende de valores pasados. Útil para series con persistencia.",
             "MA": "Media Móvil: El valor actual depende de errores pasados. Útil para modelar shocks transitorios.",
             "ARMA": "Combinación AR + MA: Para series estacionarias con estructura compleja.",
-            "ARIMA": "ARMA Integrado: Incluye diferenciación para series no estacionarias con tendencia."
+            "ARIMA": "ARMA Integrado: Incluye diferenciación para series no estacionarias con tendencia.",
+            "SARIMA": "ARIMA Estacional: Añade componentes estacionales (P,D,Q) y periodo m para ciclos repetitivos.",
         }
 
         if model_type is None:
@@ -1229,6 +1230,66 @@ def server(input, output, session):
                 ),
                 class_="row mb-3"
             )
+        elif model_type == "SARIMA":
+            return ui.div(
+                ui.div(
+                    create_form_group(
+                        label="Periodo estacional (m)",
+                        control=ui.input_numeric("m_order", "", value=12, min=2, max=365),
+                        help_text="Longitud del ciclo estacional (p. ej. 12 mensual, 7 semanal)"
+                    ),
+                    class_="col-md-12 mb-3"
+                ),
+                ui.div(
+                    create_form_group(
+                        label="Orden AR (p)",
+                        control=ui.input_numeric("p_order", "", value=1, min=0, max=10),
+                        help_text="Términos autorregresivos"
+                    ),
+                    class_="col-md-3"
+                ),
+                ui.div(
+                    create_form_group(
+                        label="Diferenciación (d)",
+                        control=ui.input_numeric("d_order", "", value=1, min=0, max=3),
+                        help_text="Diferenciación no estacional"
+                    ),
+                    class_="col-md-3"
+                ),
+                ui.div(
+                    create_form_group(
+                        label="Orden MA (q)",
+                        control=ui.input_numeric("q_order", "", value=1, min=0, max=10),
+                        help_text="Media móvil no estacional"
+                    ),
+                    class_="col-md-3"
+                ),
+                ui.div(
+                    create_form_group(
+                        label="Orden AR estacional (P)",
+                        control=ui.input_numeric("P_order", "", value=1, min=0, max=5),
+                        help_text="AR en rezagos m, 2m, …"
+                    ),
+                    class_="col-md-3"
+                ),
+                ui.div(
+                    create_form_group(
+                        label="Dif. estacional (D)",
+                        control=ui.input_numeric("D_order", "", value=1, min=0, max=2),
+                        help_text="Diferenciación estacional"
+                    ),
+                    class_="col-md-3"
+                ),
+                ui.div(
+                    create_form_group(
+                        label="Orden MA estacional (Q)",
+                        control=ui.input_numeric("Q_order", "", value=1, min=0, max=5),
+                        help_text="MA estacional"
+                    ),
+                    class_="col-md-3"
+                ),
+                class_="row mb-3"
+            )
         
         return ui.div()
 
@@ -1296,7 +1357,7 @@ def server(input, output, session):
         except Exception:
             raw = None
         model_type = _effective_model_type_display(raw, state.get("model_type"))
-        if model_type not in ["AR", "MA", "ARMA", "ARIMA"]:
+        if model_type not in ["AR", "MA", "ARMA", "ARIMA", "SARIMA"]:
             return ui.div()
         status = tslib_service.get_spark_parallel_status(model_type=model_type)
         badge_class = "status-success" if status.get("available") else "status-warning"
@@ -1426,7 +1487,7 @@ def server(input, output, session):
         _mt = state.get("model_type")
         parallel_workflow = state.get("parallel_workflow")
 
-        dual = _mt in ("ARIMA", "AR", "MA", "ARMA") and parallel_workflow is not None
+        dual = _mt in ("ARIMA", "SARIMA", "AR", "MA", "ARMA") and parallel_workflow is not None
 
         if dual:
             metrics_par = tslib_service.get_parallel_model_metrics(parallel_workflow, model_type=_mt)
@@ -1501,7 +1562,7 @@ def server(input, output, session):
         values: List[float] = []
         colors: List[str] = []
 
-        if mt in ("ARIMA", "AR", "MA", "ARMA"):
+        if mt in ("ARIMA", "SARIMA", "AR", "MA", "ARMA"):
             if t_lin is not None:
                 labels.append("Lineal (statsmodels, alineado)")
                 values.append(float(t_lin))
@@ -1572,7 +1633,7 @@ def server(input, output, session):
         mt = state.get("model_type")
 
         if (
-            mt in ("ARIMA", "AR", "MA", "ARMA")
+            mt in ("ARIMA", "SARIMA", "AR", "MA", "ARMA")
             and forecast_results
             and parallel_forecast_results
             and _has_forecast_values(forecast_results)
@@ -1645,7 +1706,7 @@ def server(input, output, session):
         pfc = pr.get("forecast", [])
 
         if (
-            state.get("model_type") in ("ARIMA", "AR", "MA", "ARMA")
+            state.get("model_type") in ("ARIMA", "SARIMA", "AR", "MA", "ARMA")
             and _forecast_seq_len(pfc) > 0
             and _forecast_seq_len(forecast) > 0
         ):
@@ -1681,10 +1742,11 @@ def server(input, output, session):
 
     @render_plotly
     def forecast_diff_horizon_plot():
-        """|lineal − paralelo| por horizonte (solo ARIMA con ambas rutas), interactivo."""
+        """|lineal − paralelo| por horizonte (ARIMA/SARIMA con ambas rutas), interactivo."""
         state = app_state.get()
         if not state.get("analysis_complete") or state.get("model_type") not in (
             "ARIMA",
+            "SARIMA",
             "AR",
             "MA",
             "ARMA",
@@ -1776,11 +1838,12 @@ def server(input, output, session):
     def linear_model_title():
         """Show linear model title (statsmodels for ARIMA, TSLib for AR/MA/ARMA)."""
         mt = app_state.get().get("model_type")
-        label = (
-            "Modelo lineal (statsmodels)"
-            if mt in ("ARIMA", "AR", "MA", "ARMA")
-            else "Modelo lineal (TSLib)"
-        )
+        if mt in ("ARIMA", "AR", "MA", "ARMA"):
+            label = "Modelo lineal (statsmodels)"
+        elif mt == "SARIMA":
+            label = "Modelo lineal (TSLib SARIMA)"
+        else:
+            label = "Modelo lineal (TSLib)"
         return ui.tags.h4(label, class_="mb-3")
     
     @render.ui
@@ -1823,7 +1886,7 @@ def server(input, output, session):
             ui.div(
                 ui.tags.h5("Pronóstico paralelo (Spark)"),
                 ui.tags.p(
-                    "Con ARIMA y ambas rutas, el gráfico coincide con «Pronóstico» arriba (verde = lineal, rosa = paralelo).",
+                    "Con ARIMA/SARIMA y ambas rutas, el gráfico coincide con «Pronóstico» arriba (verde = lineal, rosa = paralelo).",
                     class_="text-muted small mb-2",
                 ),
                 output_widget("parallel_forecast_plot", height="420px"),
@@ -1974,7 +2037,7 @@ def server(input, output, session):
             return _plotly_empty_fig("Ejecuta el análisis primero")
 
         if (
-            state.get("model_type") in ("ARIMA", "AR", "MA", "ARMA")
+            state.get("model_type") in ("ARIMA", "SARIMA", "AR", "MA", "ARMA")
             and state.get("forecast_results")
             and state.get("parallel_forecast_results")
             and _has_forecast_values(state.get("forecast_results"))
@@ -2048,7 +2111,7 @@ def server(input, output, session):
             return ui.div(ui.tags.p("Ejecuta el análisis primero", class_="text-muted"))
 
         if (
-            state.get("model_type") in ("ARIMA", "AR", "MA", "ARMA")
+            state.get("model_type") in ("ARIMA", "SARIMA", "AR", "MA", "ARMA")
             and _has_forecast_values(state.get("forecast_results"))
             and _has_forecast_values(state.get("parallel_forecast_results"))
         ):
@@ -2507,7 +2570,7 @@ def server(input, output, session):
 
         if model_type is None:
             ui.notification_show(
-                "Selecciona un tipo de modelo (AR, MA, ARMA o ARIMA) antes de ejecutar.",
+                "Selecciona un tipo de modelo (AR, MA, ARMA, ARIMA o SARIMA) antes de ejecutar.",
                 type="warning",
                 duration=4,
             )
@@ -2571,6 +2634,15 @@ def server(input, output, session):
                     d = input.d_order() if hasattr(input, 'd_order') else 1
                     q = input.q_order() if hasattr(input, 'q_order') else 1
                     order = (p, d, q)
+                elif model_type == "SARIMA":
+                    p = input.p_order() if hasattr(input, "p_order") else 1
+                    d = input.d_order() if hasattr(input, "d_order") else 1
+                    q = input.q_order() if hasattr(input, "q_order") else 1
+                    P = input.P_order() if hasattr(input, "P_order") else 1
+                    D = input.D_order() if hasattr(input, "D_order") else 1
+                    Q = input.Q_order() if hasattr(input, "Q_order") else 1
+                    m = input.m_order() if hasattr(input, "m_order") else 12
+                    order = (p, d, q, P, D, Q, m)
             
             runtime_msgs: list[str] = []
             new_state = state.copy()
@@ -2598,6 +2670,10 @@ def server(input, output, session):
                 exec_log.append(
                     "Secuencia ARMA: paralelo Spark (ParallelARMAWorkflow) → lineal statsmodels ARIMA(p,0,q) alineado."
                 )
+            elif model_type == "SARIMA":
+                exec_log.append(
+                    "Secuencia SARIMA: paralelo Spark (ParallelSARIMAWorkflow) → lineal TSLib SARIMA (mismo orden cuando Spark OK)."
+                )
             else:
                 exec_log.append("Ajustando modelo...")
             new_state["execution_log"] = exec_log
@@ -2611,11 +2687,108 @@ def server(input, output, session):
                     return (1,)
                 if mt == "ARMA":
                     return (1, 1)
+                if mt == "SARIMA":
+                    return (1, 1, 1, 1, 1, 1, 12)
                 return (1, 1, 1)
 
             placeholder_order = _spark_placeholder_order(model_type, order)
 
-            if model_type == "ARIMA":
+            if model_type == "SARIMA":
+                parallel_workflow = None
+                parallel_forecast_results = None
+                time_parallel_fit_s = None
+                new_state = app_state.get().copy()
+                new_state["execution_log"].append(
+                    "Ajustando SARIMA paralelo (Spark, ParallelSARIMAWorkflow)..."
+                )
+                app_state.set(new_state)
+                try:
+                    t_par0 = time.perf_counter()
+                    parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
+                        data=data,
+                        model_type=model_type,
+                        order=placeholder_order,
+                        steps=forecast_steps,
+                        validation_report=quality_report,
+                    )
+                    time_parallel_fit_s = float(time.perf_counter() - t_par0)
+                    new_state = app_state.get().copy()
+                    backend = getattr(parallel_workflow, "backend_", "desconocido")
+                    new_state["execution_log"].append(f"✓ SARIMA paralelo completado (backend: {backend})")
+                    app_state.set(new_state)
+                except Exception as e:
+                    error_msg = f"Ruta paralela Spark (SARIMA): {type(e).__name__}: {str(e)}"
+                    logger.error(error_msg)
+                    logger.error(traceback.format_exc())
+                    new_state = app_state.get().copy()
+                    new_state["execution_log"].append(f"⚠ {error_msg}")
+                    app_state.set(new_state)
+
+                if parallel_forecast_results:
+                    runtime_msgs.extend(
+                        parallel_forecast_results.get("parallel_runtime_warnings") or []
+                    )
+
+                if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
+                    sm_order = tuple(int(x) for x in parallel_workflow.order_)
+                    new_state = app_state.get().copy()
+                    p, d, q, P, D, Q, m = sm_order
+                    new_state["execution_log"].append(
+                        f"Orden lineal alineado con workflow paralelo: SARIMA({p},{d},{q})x({P},{D},{Q})_{m}"
+                    )
+                    app_state.set(new_state)
+                elif order is not None and len(order) == 7:
+                    sm_order = tuple(int(x) for x in order)
+                else:
+                    sm_order = (1, 1, 1, 1, 1, 1, 12)
+                    runtime_msgs.append(
+                        "SARIMA lineal: orden (1,1,1)x(1,1,1)_12 por defecto (sin orden del workflow ni manual completo)."
+                    )
+
+                new_state = app_state.get().copy()
+                new_state["execution_log"].append("Ajustando SARIMA lineal (TSLib)...")
+                app_state.set(new_state)
+
+                t_lin0 = time.perf_counter()
+
+                def _fit_linear_sarima():
+                    if parallel_workflow is not None and getattr(
+                        parallel_workflow, "working_data_", None
+                    ) is not None:
+                        return tslib_service.fit_sarima_aligned_to_parallel_workflow(
+                            parallel_workflow
+                        )
+                    return tslib_service.fit_model(
+                        data=np.asarray(data, dtype=float),
+                        model_type="SARIMA",
+                        order=sm_order,
+                        auto_select=False,
+                    )
+
+                fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_sarima)
+                time_linear_fit_s = float(time.perf_counter() - t_lin0)
+                time_statsmodels_fit_s = None
+                runtime_msgs.extend(w_fit)
+
+                effective_order = str(getattr(fitted_model, "order", sm_order))
+                new_state = app_state.get().copy()
+                new_state["execution_log"].append(f"Orden efectivo lineal (TSLib): {effective_order}")
+                app_state.set(new_state)
+
+                new_state = app_state.get().copy()
+                new_state["execution_log"].append("Generando pronóstico (TSLib SARIMA)...")
+                app_state.set(new_state)
+
+                forecast_results, w_fc = run_with_recorded_warnings(
+                    lambda: tslib_service.get_forecast(
+                        model=fitted_model,
+                        steps=forecast_steps,
+                        return_conf_int=include_conf,
+                    )
+                )
+                runtime_msgs.extend(w_fc)
+
+            elif model_type == "ARIMA":
                 parallel_workflow = None
                 parallel_forecast_results = None
                 time_parallel_fit_s = None
