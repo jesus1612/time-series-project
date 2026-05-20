@@ -335,19 +335,19 @@ class ParallelMAWorkflow:
     def _fit_sliding_spark(self, windows: List[Dict[str, Any]], q_list: List[int]) -> pd.DataFrame:
         import time as _time
 
-        tasks_list = []
-        for w in windows:
-            for q in q_list:
-                tasks_list.append(
-                    {
-                        "window_id": w["window_id"],
-                        "window_data": w["data"].tolist(),
-                        "window_size": len(w["data"]),
-                        "q": q,
-                    }
-                )
-        if not tasks_list:
+        if not windows or not q_list:
             raise ValueError("Parallel MA: no sliding tasks.")
+
+        q_orders = tuple(int(x) for x in q_list)
+
+        tasks_list = [
+            {
+                "window_id": w["window_id"],
+                "window_data": w["data"].tolist(),
+                "window_size": len(w["data"]),
+            }
+            for w in windows
+        ]
 
         tasks_pandas = pd.DataFrame(tasks_list)
         schema = StructType(
@@ -355,7 +355,6 @@ class ParallelMAWorkflow:
                 StructField("window_id", IntegerType(), True),
                 StructField("window_data", ArrayType(DoubleType()), True),
                 StructField("window_size", IntegerType(), True),
-                StructField("q", IntegerType(), True),
             ]
         )
         tasks_df = self.spark.createDataFrame(tasks_pandas, schema=schema)
@@ -411,57 +410,58 @@ class ParallelMAWorkflow:
             for pdf in iterator:
                 for _, row in pdf.iterrows():
                     wid = int(row["window_id"])
-                    q = int(row["q"])
                     wd = np.asarray(row["window_data"], dtype=float)
-                    try:
-                        min_obs = max(q + 10, 30)
-                        if len(wd) < min_obs:
-                            raise ValueError(f"short window {len(wd)}")
-                        model = MAProcess(order=q, n_jobs=1)
-                        with warnings.catch_warnings():
-                            warnings.simplefilter("ignore")
-                            model.fit(wd)
-                        fp = model._fitted_params
-                        ll = float(fp["log_likelihood"])
-                        n_obs = len(wd)
-                        n_params = q + 1
-                        aicc = InformationCriteria.aicc(ll, n_params, n_obs)
-                        theta = [float(fp["parameters"].get(f"theta_{i+1}", 0.0)) for i in range(q)]
-                        mu = float(model.mean if hasattr(model, "mean") else 0.0)
-                        sig2 = float(fp["parameters"].get("sigma2", 0.0))
-                        rows.append(
-                            {
-                                "window_id": wid,
-                                "q": q,
-                                "success": True,
-                                "aicc": float(aicc),
-                                "aic": float(fp["aic"]),
-                                "bic": float(fp["bic"]),
-                                "log_likelihood": ll,
-                                "phi": [],
-                                "theta": theta,
-                                "c": mu,
-                                "sigma2": sig2,
-                                "error": "",
-                            }
-                        )
-                    except Exception as e:
-                        rows.append(
-                            {
-                                "window_id": wid,
-                                "q": q,
-                                "success": False,
-                                "aicc": np.inf,
-                                "aic": np.inf,
-                                "bic": np.inf,
-                                "log_likelihood": np.nan,
-                                "phi": [],
-                                "theta": [],
-                                "c": 0.0,
-                                "sigma2": 0.0,
-                                "error": str(e)[:200],
-                            }
-                        )
+                    for q in q_orders:
+                        q = int(q)
+                        try:
+                            min_obs = max(q + 10, 30)
+                            if len(wd) < min_obs:
+                                raise ValueError(f"short window {len(wd)}")
+                            model = MAProcess(order=q, n_jobs=1)
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                model.fit(wd)
+                            fp = model._fitted_params
+                            ll = float(fp["log_likelihood"])
+                            n_obs = len(wd)
+                            n_params = q + 1
+                            aicc = InformationCriteria.aicc(ll, n_params, n_obs)
+                            theta = [float(fp["parameters"].get(f"theta_{i+1}", 0.0)) for i in range(q)]
+                            mu = float(model.mean if hasattr(model, "mean") else 0.0)
+                            sig2 = float(fp["parameters"].get("sigma2", 0.0))
+                            rows.append(
+                                {
+                                    "window_id": wid,
+                                    "q": q,
+                                    "success": True,
+                                    "aicc": float(aicc),
+                                    "aic": float(fp["aic"]),
+                                    "bic": float(fp["bic"]),
+                                    "log_likelihood": ll,
+                                    "phi": [],
+                                    "theta": theta,
+                                    "c": mu,
+                                    "sigma2": sig2,
+                                    "error": "",
+                                }
+                            )
+                        except Exception as e:
+                            rows.append(
+                                {
+                                    "window_id": wid,
+                                    "q": q,
+                                    "success": False,
+                                    "aicc": np.inf,
+                                    "aic": np.inf,
+                                    "bic": np.inf,
+                                    "log_likelihood": np.nan,
+                                    "phi": [],
+                                    "theta": [],
+                                    "c": 0.0,
+                                    "sigma2": 0.0,
+                                    "error": str(e)[:200],
+                                }
+                            )
             if rows:
                 yield pd.DataFrame(rows)
 

@@ -346,20 +346,20 @@ class ParallelARMAWorkflow:
     ) -> pd.DataFrame:
         import time as _time
 
-        tasks_list = []
-        for w in windows:
-            for p, q in pq_list:
-                tasks_list.append(
-                    {
-                        "window_id": w["window_id"],
-                        "window_data": w["data"].tolist(),
-                        "window_size": len(w["data"]),
-                        "p": p,
-                        "q": q,
-                    }
-                )
-        if not tasks_list:
+        if not windows or not pq_list:
             raise ValueError("Parallel ARMA: no sliding tasks.")
+
+        combo_flat = tuple(x for p, q in pq_list for x in (p, q))
+        ncomb = len(pq_list)
+
+        tasks_list = [
+            {
+                "window_id": w["window_id"],
+                "window_data": w["data"].tolist(),
+                "window_size": len(w["data"]),
+            }
+            for w in windows
+        ]
 
         tasks_pandas = pd.DataFrame(tasks_list)
         schema = StructType(
@@ -367,8 +367,6 @@ class ParallelARMAWorkflow:
                 StructField("window_id", IntegerType(), True),
                 StructField("window_data", ArrayType(DoubleType()), True),
                 StructField("window_size", IntegerType(), True),
-                StructField("p", IntegerType(), True),
-                StructField("q", IntegerType(), True),
             ]
         )
         tasks_df = self.spark.createDataFrame(tasks_pandas, schema=schema)
@@ -425,61 +423,62 @@ class ParallelARMAWorkflow:
             for pdf in iterator:
                 for _, row in pdf.iterrows():
                     wid = int(row["window_id"])
-                    p = int(row["p"])
-                    q = int(row["q"])
                     wd = np.asarray(row["window_data"], dtype=float)
-                    try:
-                        min_obs = max(max(p, q) + 10, 30)
-                        if len(wd) < min_obs:
-                            raise ValueError(f"short window {len(wd)}")
-                        model = ARMAProcess(ar_order=p, ma_order=q, trend="c", n_jobs=1)
-                        with warnings.catch_warnings():
-                            warnings.simplefilter("ignore")
-                            model.fit(wd)
-                        fp = model._fitted_params
-                        ll = float(fp["log_likelihood"])
-                        n_obs = len(wd)
-                        n_params = p + q + 1
-                        aicc = InformationCriteria.aicc(ll, n_params, n_obs)
-                        phi = [float(fp["parameters"].get(f"phi_{i+1}", 0.0)) for i in range(p)]
-                        theta = [float(fp["parameters"].get(f"theta_{i+1}", 0.0)) for i in range(q)]
-                        c = float(model.constant if hasattr(model, "constant") else 0.0)
-                        sig2 = float(fp["parameters"].get("sigma2", 0.0))
-                        rows.append(
-                            {
-                                "window_id": wid,
-                                "p": p,
-                                "q": q,
-                                "success": True,
-                                "aicc": float(aicc),
-                                "aic": float(fp["aic"]),
-                                "bic": float(fp["bic"]),
-                                "log_likelihood": ll,
-                                "phi": phi,
-                                "theta": theta,
-                                "c": c,
-                                "sigma2": sig2,
-                                "error": "",
-                            }
-                        )
-                    except Exception as e:
-                        rows.append(
-                            {
-                                "window_id": wid,
-                                "p": p,
-                                "q": q,
-                                "success": False,
-                                "aicc": np.inf,
-                                "aic": np.inf,
-                                "bic": np.inf,
-                                "log_likelihood": np.nan,
-                                "phi": [],
-                                "theta": [],
-                                "c": 0.0,
-                                "sigma2": 0.0,
-                                "error": str(e)[:200],
-                            }
-                        )
+                    for j in range(ncomb):
+                        p = int(combo_flat[2 * j])
+                        q = int(combo_flat[2 * j + 1])
+                        try:
+                            min_obs = max(max(p, q) + 10, 30)
+                            if len(wd) < min_obs:
+                                raise ValueError(f"short window {len(wd)}")
+                            model = ARMAProcess(ar_order=p, ma_order=q, trend="c", n_jobs=1)
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                model.fit(wd)
+                            fp = model._fitted_params
+                            ll = float(fp["log_likelihood"])
+                            n_obs = len(wd)
+                            n_params = p + q + 1
+                            aicc = InformationCriteria.aicc(ll, n_params, n_obs)
+                            phi = [float(fp["parameters"].get(f"phi_{i+1}", 0.0)) for i in range(p)]
+                            theta = [float(fp["parameters"].get(f"theta_{i+1}", 0.0)) for i in range(q)]
+                            c = float(model.constant if hasattr(model, "constant") else 0.0)
+                            sig2 = float(fp["parameters"].get("sigma2", 0.0))
+                            rows.append(
+                                {
+                                    "window_id": wid,
+                                    "p": p,
+                                    "q": q,
+                                    "success": True,
+                                    "aicc": float(aicc),
+                                    "aic": float(fp["aic"]),
+                                    "bic": float(fp["bic"]),
+                                    "log_likelihood": ll,
+                                    "phi": phi,
+                                    "theta": theta,
+                                    "c": c,
+                                    "sigma2": sig2,
+                                    "error": "",
+                                }
+                            )
+                        except Exception as e:
+                            rows.append(
+                                {
+                                    "window_id": wid,
+                                    "p": p,
+                                    "q": q,
+                                    "success": False,
+                                    "aicc": np.inf,
+                                    "aic": np.inf,
+                                    "bic": np.inf,
+                                    "log_likelihood": np.nan,
+                                    "phi": [],
+                                    "theta": [],
+                                    "c": 0.0,
+                                    "sigma2": 0.0,
+                                    "error": str(e)[:200],
+                                }
+                            )
             if rows:
                 yield pd.DataFrame(rows)
 

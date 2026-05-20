@@ -3,9 +3,13 @@ from typing import Literal
 
 from shiny import ui
 
-from components.layout import create_card, create_form_group, create_file_upload_area, create_data_table
+from components.layout import create_card, create_file_upload_area
 
 DataSourceMode = Literal["upload", "local_csv"]
+
+# Demo: hide "Modo de carga" in the UI and behave as upload-only. Input id stays so app.py
+# handlers unchanged; set False to show radio + local CSV path UI again.
+_UPLOAD_ONLY_DEMO_UI = True
 
 
 def render_upload_ui(
@@ -23,25 +27,54 @@ def render_upload_ui(
         else "upload"
     )
 
+    if _UPLOAD_ONLY_DEMO_UI:
+        sel = "upload"
+
+    if _UPLOAD_ONLY_DEMO_UI:
+        load_mode_control = ui.div(
+            ui.input_radio_buttons(
+                "data_source_mode",
+                "",
+                {"upload": "upload"},
+                selected="upload",
+            ),
+            class_="tslib-upload-demo-hide-data-source",
+            style="display:none !important;position:absolute;width:0;height:0;overflow:hidden;",
+            **{"aria-hidden": "true"},
+        )
+        card_subtitle = "Sube un archivo CSV o Excel (hasta 500 MB)"
+        load_help = (
+            "Los archivos con valores faltantes (NaN) en la columna de valores no se procesan; "
+            "completa la serie antes de cargar."
+        )
+    else:
+        load_mode_control = ui.input_radio_buttons(
+            "data_source_mode",
+            "Modo de carga",
+            {
+                "upload": "Subir archivo (CSV/Excel, hasta 500 MB)",
+                "local_csv": "CSV grande — ruta en este equipo (solo .csv)",
+            },
+            selected=sel,
+        )
+        card_subtitle = (
+            "Sube un archivo mediano o usa un CSV grande por ruta local (validación por bloques)"
+        )
+        load_help = (
+            "Los archivos con valores faltantes (NaN) en la columna de valores no se procesan; "
+            "completa la serie antes de cargar. En modo CSV grande, ACF/PACF usan la muestra del escaneo; "
+            "el modelado usa las últimas N filas de la columna de valores."
+        )
+
     # Single focused upload section
     return create_card(
         title="📁 Carga de Datos",
-        subtitle="Sube un archivo mediano o usa un CSV grande por ruta local (validación por bloques)",
+        subtitle=card_subtitle,
         content=ui.div(
-            ui.input_radio_buttons(
-                "data_source_mode",
-                "Modo de carga",
-                {
-                    "upload": "Subir archivo (CSV/Excel, hasta 500 MB)",
-                    "local_csv": "CSV grande — ruta en este equipo (solo .csv)",
-                },
-                selected=sel,
-            ),
+            load_mode_control,
             ui.output_ui("heavy_local_path_ui"),
             ui.tags.p(
-                "Los archivos con valores faltantes (NaN) en la columna de valores no se procesan; "
-                "completa la serie antes de cargar. En modo CSV grande, ACF/PACF usan la muestra del escaneo; "
-                "el modelado usa las últimas N filas de la columna de valores.",
+                load_help,
                 class_="text-muted mb-2",
             ),
             ui.output_ui("upload_area_ui"),

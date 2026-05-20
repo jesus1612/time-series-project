@@ -738,49 +738,43 @@ class ParallelARIMAWorkflow:
             print(f"  Combinations: {len(combinations)}")
             print(f"  Total fits: {len(windows) * len(combinations)}")
             print("  Starting parallel computation...")
-        
-        # Create pandas DataFrame with tasks (better serialization with applyInPandas)
-        tasks_list = []
-        for window in windows:
-            for p, d, q in combinations:
-                tasks_list.append({
-                    'window_id': window['window_id'],
-                    'window_data': window['data'].tolist(),  # Convert to list for serialization
-                    'window_size': len(window['data']),
-                    'p': p,
-                    'd': d,
-                    'q': q
-                })
 
-        if not tasks_list:
+        if not windows:
             raise ValueError(
-                "Parallel ARIMA sliding fit has no tasks (empty windows or no (p,d,q) combinations). "
-                f"windows={len(windows)}, combinations={len(combinations)}."
+                "Parallel ARIMA sliding fit has no sliding windows."
+            )
+        if not combinations:
+            raise ValueError(
+                "Parallel ARIMA sliding fit has no (p,d,q) combinations."
             )
 
+        # One Spark row per window; (p,d,q) grid in UDF closure to keep task size small.
+        combo_flat = tuple(x for p, d, q in combinations for x in (p, d, q))
+        ncomb = len(combinations)
+
+        tasks_list = [
+            {
+                "window_id": window["window_id"],
+                "window_data": window["data"].tolist(),
+                "window_size": len(window["data"]),
+            }
+            for window in windows
+        ]
         tasks_pandas = pd.DataFrame(tasks_list)
-        
-        # Convert to Spark DataFrame with explicit schema
+
         from pyspark.sql.types import StructType, StructField, IntegerType, ArrayType, DoubleType
-        
+
         schema = StructType([
             StructField("window_id", IntegerType(), True),
             StructField("window_data", ArrayType(DoubleType()), True),
             StructField("window_size", IntegerType(), True),
-            StructField("p", IntegerType(), True),
-            StructField("d", IntegerType(), True),
-            StructField("q", IntegerType(), True)
         ])
-        
+
         tasks_df = self.spark.createDataFrame(tasks_pandas, schema=schema)
-        
-        # Repartition for better parallelization (one partition per CPU core)
-        # This ensures all tasks are distributed across workers
-        num_partitions = max(1, min(len(tasks_pandas), 
-                                    self.spark.sparkContext.defaultParallelism))
+
+        num_partitions = max(1, min(len(tasks_pandas), self.spark.sparkContext.defaultParallelism))
         tasks_df = tasks_df.repartition(num_partitions)
 
-        # Time to materialize / distribute task rows across partitions (cache + count)
         td0 = time.perf_counter()
         tasks_df = tasks_df.cache()
         try:
@@ -788,15 +782,15 @@ class ParallelARIMAWorkflow:
         except Exception:
             pass
         self.spark_timing_["tasks_dataframe_distribute_s"] = float(time.perf_counter() - td0)
-        
+
         if self.verbose:
             sc = self.spark.sparkContext
             actual_partitions = tasks_df.rdd.getNumPartitions()
             print(f"  📊 Parallelism Info:")
             print(f"     Cores disponibles: {sc.defaultParallelism}")
             print(f"     Partitions creadas: {actual_partitions}")
-            print(f"     Total tareas: {len(tasks_pandas)}")
-            print(f"     Tareas por partition: ~{len(tasks_pandas) / actual_partitions:.1f}")
+            print(f"     Filas Spark (1 por ventana): {len(tasks_pandas)}")
+            print(f"     Combinaciones por ventana (en worker): {ncomb}")
         
         # Define output schema
         from pyspark.sql.types import BooleanType, StringType
@@ -821,119 +815,134 @@ class ParallelARIMAWorkflow:
         # Apply function using mapInPandas (processes each row individually)
         # This avoids grouping and processes all combinations in parallel
         def fit_models_map(iterator):
-            """Process each row (window, combination pair) individually"""
+            """One input row per window; iterate ``combo_flat`` in the worker (closure)."""
             import pandas as pd
             import numpy as np
             import warnings
-            
-            # Import once per partition
+
             try:
                 from tslib.core.arima import ARIMAProcess
                 from tslib.metrics.evaluation import InformationCriteria
             except ImportError:
                 import sys
                 import os
-                # Try to find tslib in path
                 for path in sys.path:
-                    tslib_path = os.path.join(path, 'tslib')
+                    tslib_path = os.path.join(path, "tslib")
                     if os.path.exists(tslib_path):
                         if path not in sys.path:
                             sys.path.insert(0, path)
                         break
                 from tslib.core.arima import ARIMAProcess
                 from tslib.metrics.evaluation import InformationCriteria
-            
+
             results = []
-            
+
             for pdf in iterator:
                 for _, row in pdf.iterrows():
-                    try:
-                        window_id = int(row['window_id'])
-                        window_data = np.array(row['window_data'], dtype=float)
-                        p, d, q = int(row['p']), int(row['d']), int(row['q'])
-                        
-                        # Check minimum data requirement
-                        min_obs = max(p + d + q + 10, 30)
-                        if len(window_data) < min_obs:
-                            results.append({
-                                'window_id': window_id,
-                                'p': p, 'd': d, 'q': q,
-                                'success': False,
-                                'aicc': np.inf,
-                                'aic': np.inf,
-                                'bic': np.inf,
-                                'log_likelihood': np.nan,
-                                'phi': [],
-                                'theta': [],
-                                'c': 0.0,
-                                'sigma2': 0.0,
-                                'error': f'Insufficient data: {len(window_data)} < {min_obs}'
-                            })
-                            continue
-                        
-                        # Fit ARIMA model
-                        model = ARIMAProcess(
-                            ar_order=p,
-                            diff_order=d,
-                            ma_order=q,
-                            trend='c',
-                            n_jobs=1
-                        )
-                        
-                        with warnings.catch_warnings():
-                            warnings.simplefilter("ignore")
-                            model.fit(window_data)
-                        
-                        # Extract parameters
-                        params = model._fitted_params
-                        
-                        # Calculate AICc
-                        n_params = p + q + 1
-                        n_obs = len(window_data) - d
-                        
-                        aicc = InformationCriteria.aicc(
-                            log_likelihood=params['log_likelihood'],
-                            n_params=n_params,
-                            n_obs=n_obs
-                        )
-                        
-                        # Extract phi, theta, c
-                        phi = [float(params['parameters'].get(f'phi_{i+1}', 0.0)) for i in range(p)]
-                        theta = [float(params['parameters'].get(f'theta_{i+1}', 0.0)) for i in range(q)]
-                        c = float(model.constant if hasattr(model, 'constant') else 0.0)
-                        sigma2 = float(params['parameters'].get('sigma2', 0.0))
-                        
-                        results.append({
-                            'window_id': window_id,
-                            'p': p, 'd': d, 'q': q,
-                            'success': True,
-                            'aicc': float(aicc),
-                            'aic': float(params['aic']),
-                            'bic': float(params['bic']),
-                            'log_likelihood': float(params['log_likelihood']),
-                            'phi': phi,
-                            'theta': theta,
-                            'c': c,
-                            'sigma2': sigma2,
-                            'error': ''
-                        })
-                        
-                    except Exception as e:
-                        results.append({
-                            'window_id': int(row['window_id']),
-                            'p': int(row['p']), 'd': int(row['d']), 'q': int(row['q']),
-                            'success': False,
-                            'aicc': np.inf,
-                            'aic': np.inf,
-                            'bic': np.inf,
-                            'log_likelihood': np.nan,
-                            'phi': [],
-                            'theta': [],
-                            'c': 0.0,
-                            'sigma2': 0.0,
-                            'error': str(e)[:200]
-                        })
-            
+                    window_id = int(row["window_id"])
+                    window_data = np.array(row["window_data"], dtype=float)
+                    for j in range(ncomb):
+                        off = j * 3
+                        p, d, q = combo_flat[off], combo_flat[off + 1], combo_flat[off + 2]
+                        p, d, q = int(p), int(d), int(q)
+                        try:
+                            min_obs = max(p + d + q + 10, 30)
+                            if len(window_data) < min_obs:
+                                results.append(
+                                    {
+                                        "window_id": window_id,
+                                        "p": p,
+                                        "d": d,
+                                        "q": q,
+                                        "success": False,
+                                        "aicc": np.inf,
+                                        "aic": np.inf,
+                                        "bic": np.inf,
+                                        "log_likelihood": np.nan,
+                                        "phi": [],
+                                        "theta": [],
+                                        "c": 0.0,
+                                        "sigma2": 0.0,
+                                        "error": f"Insufficient data: {len(window_data)} < {min_obs}",
+                                    }
+                                )
+                                continue
+
+                            model = ARIMAProcess(
+                                ar_order=p,
+                                diff_order=d,
+                                ma_order=q,
+                                trend="c",
+                                n_jobs=1,
+                            )
+
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                model.fit(window_data)
+
+                            params = model._fitted_params
+
+                            n_params = p + q + 1
+                            n_obs = len(window_data) - d
+
+                            aicc = InformationCriteria.aicc(
+                                log_likelihood=params["log_likelihood"],
+                                n_params=n_params,
+                                n_obs=n_obs,
+                            )
+
+                            phi = [
+                                float(params["parameters"].get(f"phi_{i+1}", 0.0))
+                                for i in range(p)
+                            ]
+                            theta = [
+                                float(params["parameters"].get(f"theta_{i+1}", 0.0))
+                                for i in range(q)
+                            ]
+                            c = float(
+                                model.constant if hasattr(model, "constant") else 0.0
+                            )
+                            sigma2 = float(params["parameters"].get("sigma2", 0.0))
+
+                            results.append(
+                                {
+                                    "window_id": window_id,
+                                    "p": p,
+                                    "d": d,
+                                    "q": q,
+                                    "success": True,
+                                    "aicc": float(aicc),
+                                    "aic": float(params["aic"]),
+                                    "bic": float(params["bic"]),
+                                    "log_likelihood": float(params["log_likelihood"]),
+                                    "phi": phi,
+                                    "theta": theta,
+                                    "c": c,
+                                    "sigma2": sigma2,
+                                    "error": "",
+                                }
+                            )
+
+                        except Exception as e:
+                            results.append(
+                                {
+                                    "window_id": window_id,
+                                    "p": p,
+                                    "d": d,
+                                    "q": q,
+                                    "success": False,
+                                    "aicc": np.inf,
+                                    "aic": np.inf,
+                                    "bic": np.inf,
+                                    "log_likelihood": np.nan,
+                                    "phi": [],
+                                    "theta": [],
+                                    "c": 0.0,
+                                    "sigma2": 0.0,
+                                    "error": str(e)[:200],
+                                }
+                            )
+
             if results:
                 yield pd.DataFrame(results)
         if self.verbose:
@@ -944,8 +953,9 @@ class ParallelARIMAWorkflow:
         results_spark = tasks_df.mapInPandas(fit_models_map, schema=output_schema)
         if self.verbose:
             elapsed = time.time() - start_time
+            total_fits = len(windows) * ncomb
             print(f"  ⏱️  Ejecución completada en {elapsed:.2f}s")
-            print(f"     Throughput: {len(tasks_pandas) / elapsed:.1f} tareas/segundo")
+            print(f"     Throughput: {total_fits / max(elapsed, 1e-9):.1f} ajustes/segundo")
         # Convert to pandas (Arrow is already disabled for NumPy compatibility)
         try:
             results_df = results_spark.toPandas()

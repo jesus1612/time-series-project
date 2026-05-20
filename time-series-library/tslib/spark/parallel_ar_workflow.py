@@ -335,19 +335,19 @@ class ParallelARWorkflow:
     def _fit_sliding_spark(self, windows: List[Dict[str, Any]], p_list: List[int]) -> pd.DataFrame:
         import time as _time
 
-        tasks_list = []
-        for w in windows:
-            for p in p_list:
-                tasks_list.append(
-                    {
-                        "window_id": w["window_id"],
-                        "window_data": w["data"].tolist(),
-                        "window_size": len(w["data"]),
-                        "p": p,
-                    }
-                )
-        if not tasks_list:
+        if not windows or not p_list:
             raise ValueError("Parallel AR: no sliding tasks.")
+
+        p_orders = tuple(int(x) for x in p_list)
+
+        tasks_list = [
+            {
+                "window_id": w["window_id"],
+                "window_data": w["data"].tolist(),
+                "window_size": len(w["data"]),
+            }
+            for w in windows
+        ]
 
         tasks_pandas = pd.DataFrame(tasks_list)
         schema = StructType(
@@ -355,7 +355,6 @@ class ParallelARWorkflow:
                 StructField("window_id", IntegerType(), True),
                 StructField("window_data", ArrayType(DoubleType()), True),
                 StructField("window_size", IntegerType(), True),
-                StructField("p", IntegerType(), True),
             ]
         )
         tasks_df = self.spark.createDataFrame(tasks_pandas, schema=schema)
@@ -410,55 +409,56 @@ class ParallelARWorkflow:
             for pdf in iterator:
                 for _, row in pdf.iterrows():
                     wid = int(row["window_id"])
-                    p = int(row["p"])
                     wd = np.asarray(row["window_data"], dtype=float)
-                    try:
-                        min_obs = max(p + 10, 30)
-                        if len(wd) < min_obs:
-                            raise ValueError(f"short window {len(wd)}")
-                        model = ARProcess(order=p, trend="c", n_jobs=1)
-                        with warnings.catch_warnings():
-                            warnings.simplefilter("ignore")
-                            model.fit(wd)
-                        fp = model._fitted_params
-                        ll = float(fp["log_likelihood"])
-                        n_obs = len(wd)
-                        n_params = p + 1
-                        aicc = InformationCriteria.aicc(ll, n_params, n_obs)
-                        phi = [float(fp["parameters"].get(f"phi_{i+1}", 0.0)) for i in range(p)]
-                        c = float(model.constant if hasattr(model, "constant") else 0.0)
-                        sig2 = float(fp["parameters"].get("sigma2", 0.0))
-                        rows.append(
-                            {
-                                "window_id": wid,
-                                "p": p,
-                                "success": True,
-                                "aicc": float(aicc),
-                                "aic": float(fp["aic"]),
-                                "bic": float(fp["bic"]),
-                                "log_likelihood": ll,
-                                "phi": phi,
-                                "c": c,
-                                "sigma2": sig2,
-                                "error": "",
-                            }
-                        )
-                    except Exception as e:
-                        rows.append(
-                            {
-                                "window_id": wid,
-                                "p": p,
-                                "success": False,
-                                "aicc": np.inf,
-                                "aic": np.inf,
-                                "bic": np.inf,
-                                "log_likelihood": np.nan,
-                                "phi": [],
-                                "c": 0.0,
-                                "sigma2": 0.0,
-                                "error": str(e)[:200],
-                            }
-                        )
+                    for p in p_orders:
+                        p = int(p)
+                        try:
+                            min_obs = max(p + 10, 30)
+                            if len(wd) < min_obs:
+                                raise ValueError(f"short window {len(wd)}")
+                            model = ARProcess(order=p, trend="c", n_jobs=1)
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                model.fit(wd)
+                            fp = model._fitted_params
+                            ll = float(fp["log_likelihood"])
+                            n_obs = len(wd)
+                            n_params = p + 1
+                            aicc = InformationCriteria.aicc(ll, n_params, n_obs)
+                            phi = [float(fp["parameters"].get(f"phi_{i+1}", 0.0)) for i in range(p)]
+                            c = float(model.constant if hasattr(model, "constant") else 0.0)
+                            sig2 = float(fp["parameters"].get("sigma2", 0.0))
+                            rows.append(
+                                {
+                                    "window_id": wid,
+                                    "p": p,
+                                    "success": True,
+                                    "aicc": float(aicc),
+                                    "aic": float(fp["aic"]),
+                                    "bic": float(fp["bic"]),
+                                    "log_likelihood": ll,
+                                    "phi": phi,
+                                    "c": c,
+                                    "sigma2": sig2,
+                                    "error": "",
+                                }
+                            )
+                        except Exception as e:
+                            rows.append(
+                                {
+                                    "window_id": wid,
+                                    "p": p,
+                                    "success": False,
+                                    "aicc": np.inf,
+                                    "aic": np.inf,
+                                    "bic": np.inf,
+                                    "log_likelihood": np.nan,
+                                    "phi": [],
+                                    "c": 0.0,
+                                    "sigma2": 0.0,
+                                    "error": str(e)[:200],
+                                }
+                            )
             if rows:
                 yield pd.DataFrame(rows)
 

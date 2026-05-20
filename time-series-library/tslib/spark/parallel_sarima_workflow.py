@@ -48,6 +48,25 @@ from ..utils.checks import check_spark_availability
 from .core import get_optimized_spark_config
 from .ensure import ensure_spark_session
 
+# Spark SQL matches column names case-insensitively by default, so ``p`` and ``P`` collide.
+# Use distinct Spark field names in every mapInPandas DataFrame; restore p,d,q,P,D,Q,m in pandas.
+_REG_P, _REG_D, _REG_Q = "reg_p", "reg_d", "reg_q"
+_SEA_P, _SEA_D, _SEA_Q, _SEA_M = "sea_p", "sea_d", "sea_q", "sea_m"
+
+
+def _canonicalize_sarima_spark_order_cols(frame: pd.DataFrame) -> pd.DataFrame:
+    mapping = {
+        _REG_P: "p",
+        _REG_D: "d",
+        _REG_Q: "q",
+        _SEA_P: "P",
+        _SEA_D: "D",
+        _SEA_Q: "Q",
+        _SEA_M: "m",
+    }
+    rename = {k: v for k, v in mapping.items() if k in frame.columns}
+    return frame.rename(columns=rename) if rename else frame
+
 
 class ParallelSARIMAWorkflow:
     """
@@ -806,57 +825,42 @@ class ParallelSARIMAWorkflow:
             print(f"  Combinations: {len(combinations)}")
             print(f"  Total fits: {len(windows) * len(combinations)}")
             print("  Starting parallel computation...")
-        
-        # Create pandas DataFrame with tasks (better serialization with applyInPandas)
-        tasks_list = []
-        for window in windows:
-            for p, d, q, P, D, Q, m in combinations:
-                tasks_list.append({
-                    'window_id': window['window_id'],
-                    'window_data': window['data'].tolist(),
-                    'window_size': len(window['data']),
-                    'p': p,
-                    'd': d,
-                    'q': q,
-                    'P': P,
-                    'D': D,
-                    'Q': Q,
-                    'm': m,
-                })
 
-        if not tasks_list:
-            raise ValueError(
-                "Parallel SARIMA sliding fit has no tasks (empty windows or no (p,d,q) combinations). "
-                f"windows={len(windows)}, combinations={len(combinations)}."
-            )
+        if not windows:
+            raise ValueError("Parallel SARIMA sliding fit: no sliding windows.")
+        if not combinations:
+            raise ValueError("Parallel SARIMA sliding fit: no (p,d,q,P,D,Q,m) combinations.")
 
+        # One Spark row per window; combination grid is carried in the UDF closure (not
+        # repeated in every row) to avoid huge serialized tasks (Spark TaskSetManager WARN).
+        combo_flat: Tuple[int, ...] = tuple(
+            x for p, d, q, P, D, Q, m in combinations for x in (p, d, q, P, D, Q, m)
+        )
+        ncomb = len(combinations)
+
+        tasks_list = [
+            {
+                "window_id": window["window_id"],
+                "window_data": window["data"].tolist(),
+                "window_size": len(window["data"]),
+            }
+            for window in windows
+        ]
         tasks_pandas = pd.DataFrame(tasks_list)
-        
-        # Convert to Spark DataFrame with explicit schema
+
         from pyspark.sql.types import StructType, StructField, IntegerType, ArrayType, DoubleType
-        
+
         schema = StructType([
             StructField("window_id", IntegerType(), True),
             StructField("window_data", ArrayType(DoubleType()), True),
             StructField("window_size", IntegerType(), True),
-            StructField("p", IntegerType(), True),
-            StructField("d", IntegerType(), True),
-            StructField("q", IntegerType(), True),
-            StructField("P", IntegerType(), True),
-            StructField("D", IntegerType(), True),
-            StructField("Q", IntegerType(), True),
-            StructField("m", IntegerType(), True),
         ])
-        
+
         tasks_df = self.spark.createDataFrame(tasks_pandas, schema=schema)
-        
-        # Repartition for better parallelization (one partition per CPU core)
-        # This ensures all tasks are distributed across workers
-        num_partitions = max(1, min(len(tasks_pandas), 
-                                    self.spark.sparkContext.defaultParallelism))
+
+        num_partitions = max(1, min(len(tasks_pandas), self.spark.sparkContext.defaultParallelism))
         tasks_df = tasks_df.repartition(num_partitions)
 
-        # Time to materialize / distribute task rows across partitions (cache + count)
         td0 = time.perf_counter()
         tasks_df = tasks_df.cache()
         try:
@@ -864,28 +868,31 @@ class ParallelSARIMAWorkflow:
         except Exception:
             pass
         self.spark_timing_["tasks_dataframe_distribute_s"] = float(time.perf_counter() - td0)
-        
+
         if self.verbose:
             sc = self.spark.sparkContext
             actual_partitions = tasks_df.rdd.getNumPartitions()
             print(f"  📊 Parallelism Info:")
             print(f"     Cores disponibles: {sc.defaultParallelism}")
             print(f"     Partitions creadas: {actual_partitions}")
-            print(f"     Total tareas: {len(tasks_pandas)}")
-            print(f"     Tareas por partition: ~{len(tasks_pandas) / actual_partitions:.1f}")
+            print(f"     Filas Spark (1 por ventana): {len(tasks_pandas)}")
+            print(f"     Combinaciones por ventana (en worker): {ncomb}")
+            print(
+                f"     Ajustes por partición (aprox.): ~{len(tasks_pandas) * ncomb / max(actual_partitions, 1):.0f}"
+            )
         
         # Define output schema
         from pyspark.sql.types import BooleanType, StringType
         
         output_schema = StructType([
             StructField("window_id", IntegerType(), True),
-            StructField("p", IntegerType(), True),
-            StructField("d", IntegerType(), True),
-            StructField("q", IntegerType(), True),
-            StructField("P", IntegerType(), True),
-            StructField("D", IntegerType(), True),
-            StructField("Q", IntegerType(), True),
-            StructField("m", IntegerType(), True),
+            StructField(_REG_P, IntegerType(), True),
+            StructField(_REG_D, IntegerType(), True),
+            StructField(_REG_Q, IntegerType(), True),
+            StructField(_SEA_P, IntegerType(), True),
+            StructField(_SEA_D, IntegerType(), True),
+            StructField(_SEA_Q, IntegerType(), True),
+            StructField(_SEA_M, IntegerType(), True),
             StructField("success", BooleanType(), True),
             StructField("aicc", DoubleType(), True),
             StructField("aic", DoubleType(), True),
@@ -898,15 +905,12 @@ class ParallelSARIMAWorkflow:
             StructField("error", StringType(), True)
         ])
         
-        # Apply function using mapInPandas (processes each row individually)
-        # This avoids grouping and processes all combinations in parallel
         def fit_models_map(iterator):
-            """Process each row (window, combination pair) individually"""
+            """One input row per window; iterate ``combo_flat`` in the worker (closure)."""
             import pandas as pd
             import numpy as np
             import warnings
-            
-            # Import once per partition
+
             try:
                 from tslib.core.sarima import SARIMAProcess
                 from tslib.metrics.evaluation import InformationCriteria
@@ -914,7 +918,7 @@ class ParallelSARIMAWorkflow:
                 import sys
                 import os
                 for path in sys.path:
-                    tslib_path = os.path.join(path, 'tslib')
+                    tslib_path = os.path.join(path, "tslib")
                     if os.path.exists(tslib_path):
                         if path not in sys.path:
                             sys.path.insert(0, path)
@@ -922,29 +926,44 @@ class ParallelSARIMAWorkflow:
                 from tslib.core.sarima import SARIMAProcess
                 from tslib.metrics.evaluation import InformationCriteria
 
-            def _fit_row(row):
-                window_id = int(row['window_id'])
-                window_data = np.array(row['window_data'], dtype=float)
-                p, d, q = int(row['p']), int(row['d']), int(row['q'])
-                P, D, Q, m = int(row['P']), int(row['D']), int(row['Q']), int(row['m'])
+            def _fit_one(window_id, window_data, p, d, q, P, D, Q, m):
+                p, d, q = int(p), int(d), int(q)
+                P, D, Q, m = int(P), int(D), int(Q), int(m)
                 min_obs = max(p + q + (P + Q) * m + d + D * m + 20, 40)
                 base = {
-                    'window_id': window_id,
-                    'p': p, 'd': d, 'q': q, 'P': P, 'D': D, 'Q': Q, 'm': m,
+                    "window_id": window_id,
+                    _REG_P: p,
+                    _REG_D: d,
+                    _REG_Q: q,
+                    _SEA_P: P,
+                    _SEA_D: D,
+                    _SEA_Q: Q,
+                    _SEA_M: m,
                 }
                 if len(window_data) < min_obs:
                     return {
                         **base,
-                        'success': False,
-                        'aicc': np.inf, 'aic': np.inf, 'bic': np.inf,
-                        'log_likelihood': np.nan,
-                        'phi': [], 'theta': [], 'c': 0.0, 'sigma2': 0.0,
-                        'error': f'Insufficient data: {len(window_data)} < {min_obs}',
+                        "success": False,
+                        "aicc": np.inf,
+                        "aic": np.inf,
+                        "bic": np.inf,
+                        "log_likelihood": np.nan,
+                        "phi": [],
+                        "theta": [],
+                        "c": 0.0,
+                        "sigma2": 0.0,
+                        "error": f"Insufficient data: {len(window_data)} < {min_obs}",
                     }
                 model = SARIMAProcess(
-                    ar_order=p, diff_order=d, ma_order=q,
-                    seasonal_ar_order=P, seasonal_diff_order=D, seasonal_ma_order=Q,
-                    seasonal_period=m, trend='c', n_jobs=1,
+                    ar_order=p,
+                    diff_order=d,
+                    ma_order=q,
+                    seasonal_ar_order=P,
+                    seasonal_diff_order=D,
+                    seasonal_ma_order=Q,
+                    seasonal_period=m,
+                    trend="c",
+                    n_jobs=1,
                 )
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
@@ -953,40 +972,62 @@ class ParallelSARIMAWorkflow:
                 n_params = p + q + P + Q + 1
                 n_obs = max(len(window_data) - d - D * m, 10)
                 aicc = InformationCriteria.aicc(
-                    log_likelihood=params['log_likelihood'],
-                    n_params=n_params, n_obs=n_obs,
+                    log_likelihood=params["log_likelihood"],
+                    n_params=n_params,
+                    n_obs=n_obs,
                 )
                 return {
                     **base,
-                    'success': True,
-                    'aicc': float(aicc),
-                    'aic': float(params['aic']),
-                    'bic': float(params['bic']),
-                    'log_likelihood': float(params['log_likelihood']),
-                    'phi': [float(params['parameters'].get(f'phi_{i+1}', 0.0)) for i in range(p)],
-                    'theta': [float(params['parameters'].get(f'theta_{i+1}', 0.0)) for i in range(q)],
-                    'c': float(model.constant),
-                    'sigma2': float(params['parameters'].get('sigma2', 0.0)),
-                    'error': '',
+                    "success": True,
+                    "aicc": float(aicc),
+                    "aic": float(params["aic"]),
+                    "bic": float(params["bic"]),
+                    "log_likelihood": float(params["log_likelihood"]),
+                    "phi": [
+                        float(params["parameters"].get(f"phi_{i+1}", 0.0)) for i in range(p)
+                    ],
+                    "theta": [
+                        float(params["parameters"].get(f"theta_{i+1}", 0.0)) for i in range(q)
+                    ],
+                    "c": float(model.constant),
+                    "sigma2": float(params["parameters"].get("sigma2", 0.0)),
+                    "error": "",
                 }
 
             results = []
             for pdf in iterator:
                 for _, row in pdf.iterrows():
-                    try:
-                        results.append(_fit_row(row))
-                    except Exception as e:
-                        results.append({
-                            'window_id': int(row['window_id']),
-                            'p': int(row['p']), 'd': int(row['d']), 'q': int(row['q']),
-                            'P': int(row['P']), 'D': int(row['D']), 'Q': int(row['Q']), 'm': int(row['m']),
-                            'success': False,
-                            'aicc': np.inf, 'aic': np.inf, 'bic': np.inf,
-                            'log_likelihood': np.nan,
-                            'phi': [], 'theta': [], 'c': 0.0, 'sigma2': 0.0,
-                            'error': str(e)[:200],
-                        })
-            
+                    window_id = int(row["window_id"])
+                    window_data = np.array(row["window_data"], dtype=float)
+                    for j in range(ncomb):
+                        off = j * 7
+                        p, d, q, P, D, Q, m = combo_flat[off : off + 7]
+                        try:
+                            results.append(_fit_one(window_id, window_data, p, d, q, P, D, Q, m))
+                        except Exception as e:
+                            results.append(
+                                {
+                                    "window_id": window_id,
+                                    _REG_P: int(p),
+                                    _REG_D: int(d),
+                                    _REG_Q: int(q),
+                                    _SEA_P: int(P),
+                                    _SEA_D: int(D),
+                                    _SEA_Q: int(Q),
+                                    _SEA_M: int(m),
+                                    "success": False,
+                                    "aicc": np.inf,
+                                    "aic": np.inf,
+                                    "bic": np.inf,
+                                    "log_likelihood": np.nan,
+                                    "phi": [],
+                                    "theta": [],
+                                    "c": 0.0,
+                                    "sigma2": 0.0,
+                                    "error": str(e)[:200],
+                                }
+                            )
+
             if results:
                 yield pd.DataFrame(results)
         if self.verbose:
@@ -997,11 +1038,13 @@ class ParallelSARIMAWorkflow:
         results_spark = tasks_df.mapInPandas(fit_models_map, schema=output_schema)
         if self.verbose:
             elapsed = time.time() - start_time
+            total_fits = len(windows) * ncomb
             print(f"  ⏱️  Ejecución completada en {elapsed:.2f}s")
-            print(f"     Throughput: {len(tasks_pandas) / elapsed:.1f} tareas/segundo")
+            print(f"     Throughput: {total_fits / max(elapsed, 1e-9):.1f} ajustes/segundo")
         # Convert to pandas (Arrow is already disabled for NumPy compatibility)
         try:
             results_df = results_spark.toPandas()
+            results_df = _canonicalize_sarima_spark_order_cols(results_df)
         except Exception as e:
             # Fallback: collect rows manually
             if self.verbose:
@@ -1011,9 +1054,13 @@ class ParallelSARIMAWorkflow:
             for row in results_rows:
                 results_list.append({
                     'window_id': row.window_id,
-                    'p': row.p,
-                    'd': row.d,
-                    'q': row.q,
+                    'p': int(getattr(row, _REG_P)),
+                    'd': int(getattr(row, _REG_D)),
+                    'q': int(getattr(row, _REG_Q)),
+                    'P': int(getattr(row, _SEA_P)),
+                    'D': int(getattr(row, _SEA_D)),
+                    'Q': int(getattr(row, _SEA_Q)),
+                    'm': int(getattr(row, _SEA_M)),
                     'success': row.success,
                     'aicc': float(row.aicc) if row.aicc is not None else np.inf,
                     'aic': float(row.aic) if row.aic is not None else np.inf,
@@ -1316,9 +1363,16 @@ class ParallelSARIMAWorkflow:
         n = len(data)
         window_size = n // num_windows
         
-        # Ensure minimum window size based on current order
-        p, d, q = self.order_ if self.order_ else (1, 0, 1)
-        min_required = max(p, q) + 10
+        # Ensure minimum window size based on current order (SARIMA 7-tuple)
+        if self.order_ is not None and len(self.order_) == 7:
+            p, d, q, P, D, Q, m = self.order_
+            min_required = max(int(p + q + (P + Q) * m + d + D * m + 20), 40)
+        elif self.order_ is not None and len(self.order_) >= 3:
+            p, d, q = int(self.order_[0]), int(self.order_[1]), int(self.order_[2])
+            min_required = max(p, q) + 10
+        else:
+            p, d, q = 1, 0, 1
+            min_required = max(p, q) + 10
         min_window_size = int(min_required / min_train_pct) + 10
         
         window_size = max(window_size, min_window_size)
@@ -1409,13 +1463,13 @@ class ParallelSARIMAWorkflow:
                     "test_data": np.asarray(window["test_data"], dtype=float).tolist(),
                     "train_size": int(window["train_size"]),
                     "test_size": int(window["test_size"]),
-                    "p": p,
-                    "d": d,
-                    "q": q,
-                    "P": P,
-                    "D": D,
-                    "Q": Q,
-                    "m": m,
+                    _REG_P: p,
+                    _REG_D: d,
+                    _REG_Q: q,
+                    _SEA_P: P,
+                    _SEA_D: D,
+                    _SEA_Q: Q,
+                    _SEA_M: m,
                 }
             )
 
@@ -1429,13 +1483,13 @@ class ParallelSARIMAWorkflow:
                 StructField("test_data", ArrayType(DoubleType()), True),
                 StructField("train_size", IntegerType(), True),
                 StructField("test_size", IntegerType(), True),
-                StructField("p", IntegerType(), True),
-                StructField("d", IntegerType(), True),
-                StructField("q", IntegerType(), True),
-                StructField("P", IntegerType(), True),
-                StructField("D", IntegerType(), True),
-                StructField("Q", IntegerType(), True),
-                StructField("m", IntegerType(), True),
+                StructField(_REG_P, IntegerType(), True),
+                StructField(_REG_D, IntegerType(), True),
+                StructField(_REG_Q, IntegerType(), True),
+                StructField(_SEA_P, IntegerType(), True),
+                StructField(_SEA_D, IntegerType(), True),
+                StructField(_SEA_Q, IntegerType(), True),
+                StructField(_SEA_M, IntegerType(), True),
             ]
         )
         tasks_df = self.spark.createDataFrame(tasks_pandas, schema=schema_in)
@@ -1447,13 +1501,13 @@ class ParallelSARIMAWorkflow:
         output_schema = StructType(
             [
                 StructField("window_id", IntegerType(), True),
-                StructField("p", IntegerType(), True),
-                StructField("d", IntegerType(), True),
-                StructField("q", IntegerType(), True),
-                StructField("P", IntegerType(), True),
-                StructField("D", IntegerType(), True),
-                StructField("Q", IntegerType(), True),
-                StructField("m", IntegerType(), True),
+                StructField(_REG_P, IntegerType(), True),
+                StructField(_REG_D, IntegerType(), True),
+                StructField(_REG_Q, IntegerType(), True),
+                StructField(_SEA_P, IntegerType(), True),
+                StructField(_SEA_D, IntegerType(), True),
+                StructField(_SEA_Q, IntegerType(), True),
+                StructField(_SEA_M, IntegerType(), True),
                 StructField("success", BooleanType(), True),
                 StructField("mae", DoubleType(), True),
                 StructField("rmse", DoubleType(), True),
@@ -1492,8 +1546,8 @@ class ParallelSARIMAWorkflow:
             for pdf in iterator:
                 for _, row in pdf.iterrows():
                     wid = int(row["window_id"])
-                    pp, dd, qq = int(row["p"]), int(row["d"]), int(row["q"])
-                    PP, DD, QQ, mm = int(row["P"]), int(row["D"]), int(row["Q"]), int(row["m"])
+                    pp, dd, qq = int(row[_REG_P]), int(row[_REG_D]), int(row[_REG_Q])
+                    PP, DD, QQ, mm = int(row[_SEA_P]), int(row[_SEA_D]), int(row[_SEA_Q]), int(row[_SEA_M])
                     train_data = np.asarray(row["train_data"], dtype=float)
                     test_data = np.asarray(row["test_data"], dtype=float)
                     ts_tr = int(row["train_size"])
@@ -1526,9 +1580,13 @@ class ParallelSARIMAWorkflow:
                         rows_out.append(
                             {
                                 "window_id": wid,
-                                "p": pp,
-                                "d": dd,
-                                "q": qq,
+                                _REG_P: pp,
+                                _REG_D: dd,
+                                _REG_Q: qq,
+                                _SEA_P: PP,
+                                _SEA_D: DD,
+                                _SEA_Q: QQ,
+                                _SEA_M: mm,
                                 "success": True,
                                 "mae": mae,
                                 "rmse": rmse,
@@ -1546,9 +1604,13 @@ class ParallelSARIMAWorkflow:
                         rows_out.append(
                             {
                                 "window_id": wid,
-                                "p": pp,
-                                "d": dd,
-                                "q": qq,
+                                _REG_P: pp,
+                                _REG_D: dd,
+                                _REG_Q: qq,
+                                _SEA_P: PP,
+                                _SEA_D: DD,
+                                _SEA_Q: QQ,
+                                _SEA_M: mm,
                                 "success": False,
                                 "mae": np.nan,
                                 "rmse": np.nan,
@@ -1570,7 +1632,7 @@ class ParallelSARIMAWorkflow:
             t0 = time.time()
 
         results_spark = tasks_df.mapInPandas(backtest_map, schema=output_schema)
-        results_df = results_spark.toPandas()
+        results_df = _canonicalize_sarima_spark_order_cols(results_spark.toPandas())
 
         if self.verbose:
             print(f"  ⏱️  Backtesting completado en {time.time() - t0:.2f}s")
@@ -1652,13 +1714,13 @@ class ParallelSARIMAWorkflow:
                 {
                     "window_id": int(window["window_id"]),
                     "train_data": np.asarray(window["train_data"], dtype=float).tolist(),
-                    "p": p,
-                    "d": d,
-                    "q": q,
-                    "P": P,
-                    "D": D,
-                    "Q": Q,
-                    "m": m,
+                    _REG_P: p,
+                    _REG_D: d,
+                    _REG_Q: q,
+                    _SEA_P: P,
+                    _SEA_D: D,
+                    _SEA_Q: Q,
+                    _SEA_M: m,
                 }
             )
 
@@ -1677,13 +1739,13 @@ class ParallelSARIMAWorkflow:
             [
                 StructField("window_id", IntegerType(), True),
                 StructField("train_data", ArrayType(DoubleType()), True),
-                StructField("p", IntegerType(), True),
-                StructField("d", IntegerType(), True),
-                StructField("q", IntegerType(), True),
-                StructField("P", IntegerType(), True),
-                StructField("D", IntegerType(), True),
-                StructField("Q", IntegerType(), True),
-                StructField("m", IntegerType(), True),
+                StructField(_REG_P, IntegerType(), True),
+                StructField(_REG_D, IntegerType(), True),
+                StructField(_REG_Q, IntegerType(), True),
+                StructField(_SEA_P, IntegerType(), True),
+                StructField(_SEA_D, IntegerType(), True),
+                StructField(_SEA_Q, IntegerType(), True),
+                StructField(_SEA_M, IntegerType(), True),
             ]
         )
         tasks_df = self.spark.createDataFrame(tasks_pandas, schema=schema_in)
@@ -1693,13 +1755,13 @@ class ParallelSARIMAWorkflow:
         output_schema = StructType(
             [
                 StructField("window_id", IntegerType(), True),
-                StructField("p", IntegerType(), True),
-                StructField("d", IntegerType(), True),
-                StructField("q", IntegerType(), True),
-                StructField("P", IntegerType(), True),
-                StructField("D", IntegerType(), True),
-                StructField("Q", IntegerType(), True),
-                StructField("m", IntegerType(), True),
+                StructField(_REG_P, IntegerType(), True),
+                StructField(_REG_D, IntegerType(), True),
+                StructField(_REG_Q, IntegerType(), True),
+                StructField(_SEA_P, IntegerType(), True),
+                StructField(_SEA_D, IntegerType(), True),
+                StructField(_SEA_Q, IntegerType(), True),
+                StructField(_SEA_M, IntegerType(), True),
                 StructField("ljung_box_statistic", DoubleType(), True),
                 StructField("ljung_box_p_value", DoubleType(), True),
                 StructField("ljung_box_pass", BooleanType(), True),
@@ -1740,8 +1802,8 @@ class ParallelSARIMAWorkflow:
             for pdf in iterator:
                 for _, row in pdf.iterrows():
                     wid = int(row["window_id"])
-                    pp, dd, qq = int(row["p"]), int(row["d"]), int(row["q"])
-                    PP, DD, QQ, mm = int(row["P"]), int(row["D"]), int(row["Q"]), int(row["m"])
+                    pp, dd, qq = int(row[_REG_P]), int(row[_REG_D]), int(row[_REG_Q])
+                    PP, DD, QQ, mm = int(row[_SEA_P]), int(row[_SEA_D]), int(row[_SEA_Q]), int(row[_SEA_M])
                     train_data = np.asarray(row["train_data"], dtype=float)
                     try:
                         model = SARIMAProcess(
@@ -1784,13 +1846,13 @@ class ParallelSARIMAWorkflow:
                         rows_out.append(
                             {
                                 "window_id": wid,
-                                "p": pp,
-                                "d": dd,
-                                "q": qq,
-                                "P": PP,
-                                "D": DD,
-                                "Q": QQ,
-                                "m": mm,
+                                _REG_P: pp,
+                                _REG_D: dd,
+                                _REG_Q: qq,
+                                _SEA_P: PP,
+                                _SEA_D: DD,
+                                _SEA_Q: QQ,
+                                _SEA_M: mm,
                                 "ljung_box_statistic": float(ljung_box["statistic"]),
                                 "ljung_box_p_value": float(ljung_box["p_value"]),
                                 "ljung_box_pass": bool(ljung_box_pass),
@@ -1811,13 +1873,13 @@ class ParallelSARIMAWorkflow:
                         rows_out.append(
                             {
                                 "window_id": wid,
-                                "p": pp,
-                                "d": dd,
-                                "q": qq,
-                                "P": PP,
-                                "D": DD,
-                                "Q": QQ,
-                                "m": mm,
+                                _REG_P: pp,
+                                _REG_D: dd,
+                                _REG_Q: qq,
+                                _SEA_P: PP,
+                                _SEA_D: DD,
+                                _SEA_Q: QQ,
+                                _SEA_M: mm,
                                 "ljung_box_statistic": np.nan,
                                 "ljung_box_p_value": np.nan,
                                 "ljung_box_pass": False,
@@ -1839,7 +1901,9 @@ class ParallelSARIMAWorkflow:
             print("  🚀 Diagnóstico de residuos en Spark (mapInPandas)...")
             t0 = time.time()
 
-        diagnostics_df = tasks_df.mapInPandas(diagnose_map, schema=output_schema).toPandas()
+        diagnostics_df = _canonicalize_sarima_spark_order_cols(
+            tasks_df.mapInPandas(diagnose_map, schema=output_schema).toPandas()
+        )
 
         if self.verbose:
             print(f"  ⏱️  Diagnóstico completado en {time.time() - t0:.2f}s")
@@ -2333,17 +2397,24 @@ class ParallelSARIMAWorkflow:
         
         summary = []
         summary.append("="*70)
-        summary.append("PARALLEL ARIMA WORKFLOW SUMMARY")
+        summary.append("PARALLEL SARIMA WORKFLOW SUMMARY")
         summary.append("="*70)
         summary.append("")
         
         # Final model
-        summary.append(f"Final Model: ARIMA{self.order_}")
+        if self.order_ is not None and len(self.order_) == 7:
+            p, d, q, P, D, Q, m = self.order_
+            summary.append(f"Final Model: SARIMA({p},{d},{q})x({P},{D},{Q})_{m}")
+        else:
+            summary.append(f"Final Model: SARIMA{self.order_}")
         summary.append("")
         
         # Parameters
         summary.append("Parameters:")
-        p, d, q = self.order_
+        if self.order_ is not None and len(self.order_) == 7:
+            p, d, q, P, D, Q, m = self.order_
+        else:
+            p, d, q = (int(self.order_[0]), int(self.order_[1]), int(self.order_[2])) if self.order_ and len(self.order_) >= 3 else (1, 0, 1)
         if p > 0:
             summary.append(f"  AR coefficients (φ): {[f'{x:.4f}' for x in self.parameters_['phi']]}")
         if q > 0:

@@ -127,6 +127,35 @@ def synthetic_arima_eval_benchmark(
     return pd.DataFrame({"date": dates.strftime("%Y-%m-%d"), "y": y.astype(float)})
 
 
+def synthetic_sarima_eval_benchmark(
+    n: int = 240,
+    *,
+    seasonal_period: int = 12,
+    seed: int = 7,
+    phi: float = 0.55,
+    theta: float = 0.35,
+    sigma: float = 1.8,
+) -> pd.DataFrame:
+    """
+    Monthly series for SARIMA evaluation: trend + stable seasonality (m=12) + ARMA(1,1) noise.
+
+    240 points (~20 years), uniform YYYY-MM-DD dates, no NaN. Suitable for auto m=12,
+    seasonal differencing, and hold-out forecasts in the Shiny app.
+    """
+    m = int(seasonal_period)
+    rng = np.random.default_rng(seed)
+    t = np.arange(n, dtype=float)
+    trend = 90.0 + 0.18 * t
+    seasonal = 14.0 * np.sin(2 * np.pi * t / m) + 7.0 * np.cos(2 * np.pi * t / m)
+    w = np.zeros(n + 1)
+    eps = rng.standard_normal(n + 1) * sigma
+    for i in range(1, n):
+        w[i] = phi * w[i - 1] + eps[i] + theta * eps[i - 1]
+    y = trend + seasonal + w[1 : n + 1]
+    dates = pd.date_range("2005-01-01", periods=n, freq="MS")
+    return pd.DataFrame({"date": dates.strftime("%Y-%m-%d"), "sales": y.astype(float)})
+
+
 def main() -> None:
     _ensure_out()
     try_statsmodels_classics()
@@ -136,6 +165,7 @@ def main() -> None:
     _write(large_synthetic(10_000, seed=4), "large_synthetic_10k.csv")
     _write(large_synthetic(50_000, seed=5), "large_synthetic_50k.csv")
     _write(synthetic_arima_eval_benchmark(), "arima_eval_benchmark.csv")
+    _write(synthetic_sarima_eval_benchmark(), "sarima_eval_benchmark.csv")
 
     # Fallback if statsmodels classics missing
     ap_path = OUT / "airline_passengers.csv"
