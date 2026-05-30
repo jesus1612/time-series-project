@@ -252,6 +252,7 @@ def server(input, output, session):
         "fitted_model": None,
         "forecast_results": None,
         "parallel_workflow": None,
+        "sequential_workflow": None,
         "parallel_forecast_results": None,
         "analysis_complete": False,
         "execution_log": [],
@@ -372,7 +373,7 @@ def server(input, output, session):
                         fill="toself",
                         fillcolor="rgba(0,212,170,0.15)",
                         line=dict(color="rgba(0,0,0,0)"),
-                        name="IC 95% lineal",
+                        name="IC 95% tradicional",
                         showlegend=True,
                         hoverinfo="skip",
                     )
@@ -382,7 +383,7 @@ def server(input, output, session):
                     x=x_lin,
                     y=fc_lin.tolist(),
                     mode="lines",
-                    name="Pronóstico lineal",
+                    name="Pronóstico tradicional (auto_arima)",
                     line=dict(color=_COL_ARIMA_LINEAL, width=2, dash="dash"),
                 )
             )
@@ -412,7 +413,7 @@ def server(input, output, session):
                     line=dict(color=_COL_ARIMA_PARALELO, width=2, dash="dash"),
                 )
             )
-        return _plotly_forecast_layout(fig, "Pronóstico: lineal (verde) vs paralelo (rosa)")
+        return _plotly_forecast_layout(fig, "Pronóstico: tradicional (verde) vs paralelo (rosa)")
 
     # Stepper header renderer
     @render.ui
@@ -1451,7 +1452,7 @@ def server(input, output, session):
     
     @render.ui
     def metrics_cards():
-        """Render metrics cards (ARIMA + Spark: dual lineal/paralelo en la misma tarjeta y leyenda de color)."""
+        """Render metrics cards (ARIMA: tradicional vs paralelo; otros: lineal vs paralelo)."""
 
         def _fmt_float_metric(x):
             if x is None:
@@ -1491,9 +1492,10 @@ def server(input, output, session):
 
         if dual:
             metrics_par = tslib_service.get_parallel_model_metrics(parallel_workflow, model_type=_mt)
+            lin_label = "Tradicional" if _mt == "ARIMA" else "Lineal"
             legend = ui.div(
                 {"class": "metrics-palette-key mb-2"},
-                ui.tags.span("Lineal", class_="metrics-palette-swatch metrics-palette-swatch--lineal"),
+                ui.tags.span(lin_label, class_="metrics-palette-swatch metrics-palette-swatch--lineal"),
                 ui.tags.span("Paralelo", class_="metrics-palette-swatch metrics-palette-swatch--paralelo"),
             )
             cards = [
@@ -1545,6 +1547,102 @@ def server(input, output, session):
             )
 
         return ui.div(*cards, class_="metrics-grid")
+
+    @render.ui
+    def complexity_metrics_cards():
+        """ARIMA: AIC/BIC/order — secuencial (TSLib ventanas) vs paralelo Spark."""
+        state = app_state.get()
+        if state.get("model_type") != "ARIMA" or not state.get("analysis_complete"):
+            return ui.div()
+
+        seq_wf = state.get("sequential_workflow")
+        par_wf = state.get("parallel_workflow")
+        if seq_wf is None or par_wf is None:
+            return ui.div(
+                ui.tags.p("Requiere ambos workflows secuencial y paralelo.", class_="text-muted")
+            )
+
+        def _fmt(x):
+            if x is None:
+                return "N/A"
+            try:
+                return f"{float(x):.2f}"
+            except (TypeError, ValueError):
+                return "N/A"
+
+        m_seq = tslib_service.get_parallel_arima_metrics(seq_wf)
+        m_par = tslib_service.get_parallel_arima_metrics(par_wf)
+
+        def _ord(m):
+            o = m.get("order", "N/A")
+            t = str(o).strip()
+            return t[5:] if t.upper().startswith("ARIMA") else t
+
+        legend = ui.div(
+            {"class": "metrics-palette-key mb-2"},
+            ui.tags.span("Secuencial", class_="metrics-palette-swatch metrics-palette-swatch--lineal"),
+            ui.tags.span("Paralelo", class_="metrics-palette-swatch metrics-palette-swatch--paralelo"),
+        )
+        cards = [
+            create_dual_route_metric_card("AIC", "📊", _fmt(m_seq.get("aic")), _fmt(m_par.get("aic"))),
+            create_dual_route_metric_card("BIC", "📊", _fmt(m_seq.get("bic")), _fmt(m_par.get("bic"))),
+            create_dual_route_metric_card("Orden", "⚙️", _ord(m_seq), _ord(m_par)),
+        ]
+        return ui.div(legend, ui.div(*cards, class_="metrics-grid"))
+
+    @render.ui
+    def model_error_metrics_cards():
+        """MAE / RMSE / MAPE per model (traditional vs parallel for ARIMA)."""
+        state = app_state.get()
+        if not state.get("analysis_complete"):
+            return ui.div(
+                ui.tags.p("Las métricas aparecerán después de ejecutar el análisis", class_="text-muted")
+            )
+
+        em = state.get("execution_metadata") or {}
+        mt = state.get("model_type")
+        err_trad = em.get("error_metrics_traditional") or {}
+        err_par = em.get("error_metrics_parallel") or {}
+
+        if mt != "ARIMA":
+            return ui.div(
+                ui.tags.p("Métricas de error detalladas disponibles para ARIMA.", class_="text-muted")
+            )
+
+        def _fmt(v, decimals=4):
+            if v is None:
+                return "N/A"
+            try:
+                return f"{float(v):.{decimals}f}"
+            except (TypeError, ValueError):
+                return "N/A"
+
+        legend = ui.div(
+            {"class": "metrics-palette-key mb-2"},
+            ui.tags.span("Tradicional", class_="metrics-palette-swatch metrics-palette-swatch--lineal"),
+            ui.tags.span("Paralelo", class_="metrics-palette-swatch metrics-palette-swatch--paralelo"),
+        )
+        cards = [
+            create_dual_route_metric_card(
+                "MAE",
+                "📉",
+                _fmt(err_trad.get("mae")),
+                _fmt(err_par.get("mae")),
+            ),
+            create_dual_route_metric_card(
+                "RMSE",
+                "📉",
+                _fmt(err_trad.get("rmse")),
+                _fmt(err_par.get("rmse")),
+            ),
+            create_dual_route_metric_card(
+                "MAPE (%)",
+                "📉",
+                _fmt(err_trad.get("mape"), 2),
+                _fmt(err_par.get("mape"), 2),
+            ),
+        ]
+        return ui.div(legend, ui.div(*cards, class_="metrics-grid"))
     
     @render_plotly
     def execution_timing_plot():
@@ -1563,21 +1661,12 @@ def server(input, output, session):
         colors: List[str] = []
 
         if mt == "ARIMA":
-            t_lin_fc = em.get("time_linear_forecast_s")
+            t_seq = em.get("time_sequential_fit_s")
             t_par_fc = em.get("time_parallel_forecast_s")
-            t_lin_tot = em.get("time_linear_total_s")
             t_par_tot = em.get("time_parallel_total_s")
-            if t_lin is not None:
-                labels.append("Lineal: fit (auto_arima)")
-                values.append(float(t_lin))
-                colors.append("#e879a8")
-            if t_lin_fc is not None:
-                labels.append("Lineal: forecast")
-                values.append(float(t_lin_fc))
-                colors.append("#f0a8c8")
-            if t_lin_tot is not None:
-                labels.append("Lineal: total")
-                values.append(float(t_lin_tot))
+            if t_seq is not None:
+                labels.append("Secuencial: fit (workflow)")
+                values.append(float(t_seq))
                 colors.append("#c2185b")
             if t_par is not None:
                 labels.append("Paralelo: fit (workflow)")
@@ -1759,23 +1848,17 @@ def server(input, output, session):
             table_data = []
             n = min(len(forecast), len(pfc))
             for i in range(n):
-                vl = float(forecast[i])
-                vp = float(pfc[i])
-                pct = _pct_abs_parallel_vs_linear(vl, vp)
-                row = [
+                table_data.append([
                     f"t+{i+1}",
-                    f"{vl:.4f}",
-                    f"{vp:.4f}",
-                    f"{abs(vl - vp):.4f}",
-                    f"{pct:.4f}",
-                ]
-                table_data.append(row)
+                    f"{float(forecast[i]):.4f}",
+                    f"{float(pfc[i]):.4f}",
+                ])
             lin_hdr = (
-                "Lineal (auto_arima)"
+                "Tradicional (auto_arima)"
                 if state.get("model_type") == "ARIMA"
                 else "Lineal (statsmodels)"
             )
-            headers = ["Paso", lin_hdr, "Paralelo (Spark)", "|L−P|", "% |P−L|/|L|"]
+            headers = ["Paso", lin_hdr, "Paralelo (Spark)"]
             return create_data_table(table_data, headers=headers)
 
         table_data = []
@@ -1890,7 +1973,7 @@ def server(input, output, session):
         """Show linear model title (statsmodels for ARIMA, TSLib for AR/MA/ARMA)."""
         mt = app_state.get().get("model_type")
         if mt == "ARIMA":
-            label = "Modelo lineal (TSLib secuencial, 11 pasos)"
+            label = "Modelo tradicional (pmdarima auto_arima)"
         elif mt in ("AR", "MA", "ARMA"):
             label = "Modelo lineal (statsmodels)"
         elif mt == "SARIMA":
@@ -1932,14 +2015,14 @@ def server(input, output, session):
             ),
             # Forecast distance metrics (L vs P); AIC/BIC/orden están en «Métricas de evaluación»
             ui.div(
-                ui.tags.h5("Comparación de pronósticos (lineal vs paralelo):"),
+                ui.tags.h5("Pronósticos (tradicional vs paralelo):"),
                 ui.output_ui("parallel_metrics_cards"),
                 class_="mb-4"
             ),
             ui.div(
                 ui.tags.h5("Pronóstico paralelo (Spark)"),
                 ui.tags.p(
-                    "Con ARIMA/SARIMA y ambas rutas, el gráfico coincide con «Pronóstico» arriba (verde = lineal, rosa = paralelo).",
+                    "Con ARIMA y ambas rutas, el gráfico principal muestra verde = tradicional, rosa = paralelo.",
                     class_="text-muted small mb-2",
                 ),
                 output_widget("parallel_forecast_plot", height="420px"),
@@ -1981,7 +2064,7 @@ def server(input, output, session):
     
     @render.ui
     def parallel_metrics_cards():
-        """ARIMA: solo distancias entre pronósticos L vs P (AIC/BIC/orden van en métricas principales)."""
+        """ARIMA: error metrics for parallel route; other models: workflow metrics."""
         state = app_state.get()
         parallel_workflow = state.get("parallel_workflow")
         model_type = state.get("model_type", "N/A")
@@ -1989,13 +2072,27 @@ def server(input, output, session):
         if not parallel_workflow:
             return ui.div(ui.tags.p("No hay métricas disponibles", class_="text-muted"))
         
-        metrics = tslib_service.get_parallel_model_metrics(parallel_workflow, model_type=model_type)
         em = state.get("execution_metadata") or {}
-        comparison = em.get("forecast_comparison") or {}
-
+        err_par = em.get("error_metrics_parallel") or {}
         cards = []
 
-        if model_type in ("ARIMA", "AR", "MA", "ARMA"):
+        if model_type == "ARIMA" and err_par:
+            if err_par.get("mae") is not None:
+                cards.append(create_metric_card(f"{float(err_par['mae']):.4f}", "MAE (paralelo)", "📉"))
+            if err_par.get("rmse") is not None:
+                cards.append(create_metric_card(f"{float(err_par['rmse']):.4f}", "RMSE (paralelo)", "📉"))
+            if err_par.get("mape") is not None:
+                cards.append(create_metric_card(f"{float(err_par['mape']):.2f}", "MAPE % (paralelo)", "📉"))
+            if cards:
+                return ui.div(*cards, class_="metrics-grid")
+            return ui.div(
+                ui.tags.p("Sin métricas de backtest del workflow paralelo.", class_="text-muted")
+            )
+
+        metrics = tslib_service.get_parallel_model_metrics(parallel_workflow, model_type=model_type)
+
+        if model_type in ("AR", "MA", "ARMA"):
+            comparison = em.get("forecast_comparison") or {}
             if comparison:
                 cards.append(
                     create_metric_card(
@@ -2019,14 +2116,8 @@ def server(input, output, session):
                             "↔️",
                         )
                     )
-            if not cards:
-                return ui.div(
-                    ui.tags.p(
-                        "No hay métricas de comparación hasta que existan ambos pronósticos.",
-                        class_="text-muted",
-                    )
-                )
-            return ui.div(*cards, class_="metrics-grid")
+            if cards:
+                return ui.div(*cards, class_="metrics-grid")
 
         if metrics.get("order"):
             cards.append(
@@ -2698,6 +2789,9 @@ def server(input, output, session):
                     order = (p, d, q, P, D, Q, m)
             
             runtime_msgs: list[str] = []
+            sequential_workflow = None
+            time_sequential_fit_s = None
+            sequential_fit_step_timing: Dict[str, float] = {}
             new_state = state.copy()
             exec_log = [
                 "Iniciando análisis...",
@@ -2709,8 +2803,8 @@ def server(input, output, session):
                 )
             if model_type == "ARIMA":
                 exec_log.append(
-                    "Secuencia ARIMA: paralelo Spark (ADF/KPSS → ACF/PACF → rejilla → ventanas) → "
-                    "lineal auto_arima (mismos max_p/max_q; órdenes pueden diferir)."
+                    "Secuencia ARIMA: complejidad secuencial vs paralelo (ventanas) · "
+                    "resultados tradicional (auto_arima) vs paralelo Spark."
                 )
             elif model_type == "AR":
                 exec_log.append(
@@ -2850,14 +2944,19 @@ def server(input, output, session):
                 time_parallel_fit_s = None
                 time_parallel_forecast_s = None
                 time_parallel_total_s = None
+                time_sequential_fit_s = None
+                sequential_fit_step_timing = {}
                 time_linear_forecast_s = None
                 time_linear_total_s = None
+                time_linear_fit_s = None
+                time_statsmodels_fit_s = None
                 parallel_pipeline_timing: Dict[str, float] = {}
                 parallel_workflow_step_timing: Dict[str, float] = {}
                 linear_pipeline_timing: Dict[str, float] = {}
                 linear_fit_step_timing: Dict[str, float] = {}
                 arima_run_timing: Dict[str, float] = {}
                 forecast_results = None
+                fitted_model = None
 
                 arima_run = TimingTracker("arima_completo_app")
                 arima_run.start()
@@ -2934,24 +3033,67 @@ def server(input, output, session):
 
                 new_state = app_state.get().copy()
                 new_state["execution_log"].append(
-                    "Lineal: TSLib secuencial (11 pasos, fit) + pronóstico..."
+                    "Secuencial: TSLib (11 pasos, ventanas) — comparación de complejidad..."
                 )
                 app_state.set(new_state)
 
-                def _fit_linear_sequential():
-                    return tslib_service.fit_sequential_arima_pipeline(
-                        np.asarray(data, dtype=float),
-                        steps=forecast_steps,
-                        grid_mode="acf_pacf",
+                t_seq0 = time.perf_counter()
+                try:
+                    with arima_run.step("secuencial_fit"):
+                        sequential_workflow = tslib_service.fit_sequential_arima(
+                            np.asarray(data, dtype=float),
+                            verbose=False,
+                            grid_mode="acf_pacf",
+                        )
+                    time_sequential_fit_s = float(time.perf_counter() - t_seq0)
+                    sequential_fit_step_timing = dict(
+                        getattr(sequential_workflow, "linear_timing_", None) or {}
                     )
+                    new_state = app_state.get().copy()
+                    so = getattr(sequential_workflow, "order", None)
+                    new_state["execution_log"].append(
+                        f"✓ ARIMA secuencial (complejidad): ARIMA{so}"
+                    )
+                    if time_sequential_fit_s is not None:
+                        new_state["execution_log"].append(
+                            f"  ⏱ secuencial fit: {float(time_sequential_fit_s):.3f}s"
+                        )
+                    app_state.set(new_state)
+                except Exception as e:
+                    error_msg = f"Ruta secuencial (complejidad): {type(e).__name__}: {str(e)}"
+                    logger.error(error_msg)
+                    logger.error(traceback.format_exc())
+                    new_state = app_state.get().copy()
+                    new_state["execution_log"].append(f"⚠ {error_msg}")
+                    app_state.set(new_state)
 
-                with arima_run.step("lineal_fit"):
-                    fit_out, w_fit = run_with_recorded_warnings(_fit_linear_sequential)
-                fitted_model, forecast_results, linear_pipeline_timing = fit_out
+                new_state = app_state.get().copy()
+                new_state["execution_log"].append(
+                    "Tradicional: pmdarima auto_arima (resultados y pronóstico vs paralelo)..."
+                )
+                app_state.set(new_state)
+
+                def _fit_traditional_arima():
+                    fitted = tslib_service.fit_pmdarima_auto_arima_linear(
+                        np.asarray(data, dtype=float),
+                        parallel_workflow=parallel_workflow,
+                    )
+                    fc = tslib_service.get_forecast(
+                        model=fitted,
+                        steps=forecast_steps,
+                        return_conf_int=include_conf,
+                    )
+                    return fitted, fc
+
+                with arima_run.step("tradicional_fit"):
+                    fit_out, w_fit = run_with_recorded_warnings(_fit_traditional_arima)
+                fitted_model, forecast_results = fit_out
                 linear_fit_step_timing = dict(
                     getattr(fitted_model, "linear_timing_", None) or {}
                 )
-                time_linear_fit_s = linear_pipeline_timing.get("secuencial_workflow_fit")
+                time_linear_fit_s = linear_fit_step_timing.get("lineal_pmdarima_auto_arima_fit")
+                if time_linear_fit_s is None and linear_fit_step_timing.get("total_s") is not None:
+                    time_linear_fit_s = linear_fit_step_timing.get("total_s")
                 time_statsmodels_fit_s = None
                 runtime_msgs.extend(w_fit)
 
@@ -2959,33 +3101,29 @@ def server(input, output, session):
                 effective_order = str(fitted_model.order)
                 new_state = app_state.get().copy()
                 new_state["execution_log"].append(
-                    f"Orden lineal TSLib secuencial: ARIMA{effective_order} · "
-                    f"grid_mode=acf_pacf · max_p={bounds.get('max_p')}, max_q={bounds.get('max_q')}"
+                    f"Orden tradicional (auto_arima): ARIMA{effective_order} · "
+                    f"max_p={bounds.get('max_p')}, max_q={bounds.get('max_q')}"
                 )
                 if time_linear_fit_s is not None:
                     new_state["execution_log"].append(
-                        f"  ⏱ lineal fit (workflow secuencial): {float(time_linear_fit_s):.3f}s"
+                        f"  ⏱ tradicional fit: {float(time_linear_fit_s):.3f}s"
                     )
                 if parallel_order_str and parallel_order_str != f"ARIMA{effective_order}":
                     new_state["execution_log"].append(
-                        f"Nota: orden paralelo ({parallel_order_str}) ≠ orden lineal (ARIMA{effective_order})."
+                        f"Nota: orden paralelo ({parallel_order_str}) ≠ tradicional (ARIMA{effective_order})."
                     )
                 app_state.set(new_state)
 
-                with arima_run.step("lineal_forecast"):
+                with arima_run.step("tradicional_forecast"):
                     pass
-                time_linear_forecast_s = linear_pipeline_timing.get("secuencial_workflow_forecast")
-                if time_linear_fit_s is not None and time_linear_forecast_s is not None:
-                    time_linear_total_s = float(time_linear_fit_s) + float(time_linear_forecast_s)
+                time_linear_forecast_s = None
+                if time_linear_fit_s is not None:
+                    time_linear_total_s = float(time_linear_fit_s)
                 arima_run_timing = arima_run.finish()
                 new_state = app_state.get().copy()
-                if time_linear_forecast_s is not None:
+                if time_linear_fit_s is not None:
                     new_state["execution_log"].append(
-                        f"  ⏱ lineal forecast: {float(time_linear_forecast_s):.3f}s"
-                    )
-                if time_linear_total_s is not None:
-                    new_state["execution_log"].append(
-                        f"  ⏱ lineal total (fit+forecast): {float(time_linear_total_s):.3f}s"
+                        f"  ⏱ tradicional total (fit): {float(time_linear_total_s):.3f}s"
                     )
                 if arima_run_timing.get("total_s") is not None:
                     new_state["execution_log"].append(
@@ -3346,6 +3484,7 @@ def server(input, output, session):
             new_state["fitted_model"] = fitted_model
             new_state["forecast_results"] = forecast_results
             new_state["parallel_workflow"] = parallel_workflow
+            new_state["sequential_workflow"] = sequential_workflow if model_type == "ARIMA" else None
             new_state["parallel_forecast_results"] = parallel_forecast_results
             new_state["runtime_warnings"] = runtime_msgs
             linear_fc = forecast_results.get("forecast", []) if forecast_results else []
@@ -3365,21 +3504,31 @@ def server(input, output, session):
                 "spark_timing": spark_timing_meta,
             }
             if model_type == "ARIMA" and fitted_model is not None:
-                exec_meta["linear_backend"] = getattr(fitted_model, "backend_", "tslib_sequential")
+                exec_meta["linear_backend"] = getattr(fitted_model, "backend_", "pmdarima")
                 sb = getattr(fitted_model, "search_bounds", None)
                 if sb:
                     exec_meta["linear_search_bounds"] = sb
                 if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
                     exec_meta["parallel_order"] = tuple(int(x) for x in parallel_workflow.order_)
+                if sequential_workflow is not None and getattr(sequential_workflow, "order", None) is not None:
+                    exec_meta["sequential_order"] = tuple(int(x) for x in sequential_workflow.order)
+                exec_meta["time_sequential_fit_s"] = time_sequential_fit_s
                 exec_meta["time_parallel_forecast_s"] = time_parallel_forecast_s
                 exec_meta["time_parallel_total_s"] = time_parallel_total_s
                 exec_meta["time_linear_forecast_s"] = time_linear_forecast_s
                 exec_meta["time_linear_total_s"] = time_linear_total_s
+                exec_meta["error_metrics_traditional"] = tslib_service.get_residual_error_metrics(
+                    fitted_model
+                )
+                if parallel_workflow is not None:
+                    exec_meta["error_metrics_parallel"] = tslib_service.get_parallel_backtest_metrics(
+                        parallel_workflow
+                    )
                 exec_meta["arima_timing"] = {
                     "parallel_pipeline": parallel_pipeline_timing,
                     "parallel_workflow_steps": parallel_workflow_step_timing,
-                    "linear_pipeline": linear_pipeline_timing,
-                    "linear_fit_steps": linear_fit_step_timing,
+                    "sequential_fit_steps": sequential_fit_step_timing,
+                    "traditional_fit_steps": linear_fit_step_timing,
                     "arima_run_app": arima_run_timing,
                 }
             new_state["execution_metadata"] = exec_meta

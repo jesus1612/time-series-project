@@ -11,5 +11,6 @@ Justificación breve:
   escenarios no estacionales.
 """
 
-DEFAULT_MIN_SERIES_LENGTH = 3
+# Minimum observations for app validation and model fit (validation=True).
+DEFAULT_MIN_SERIES_LENGTH = 50
 DEFAULT_MAX_MISSING_RATIO = 0.10

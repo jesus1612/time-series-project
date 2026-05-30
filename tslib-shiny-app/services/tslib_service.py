@@ -11,6 +11,7 @@ import logging
 
 # Import TSLib components (ARIMA lineal en la app usa pmdarima auto_arima; AR/MA/ARMA usan statsmodels)
 from tslib import ARModel, MAModel, ARMAModel, SARIMAModel
+from tslib.preprocessing.constants import DEFAULT_MIN_SERIES_LENGTH
 from tslib.preprocessing.validation import DataValidator
 from tslib.preprocessing import suggest_datetime_column, suggest_numeric_columns
 
@@ -101,7 +102,10 @@ def _validator_issue_to_spanish(issue: str) -> str:
             "(ver política documentada; por defecto 10 % de la serie)."
         )
     if issue.startswith("Data too short"):
-        return "La serie no alcanza la longitud mínima requerida por el validador."
+        return (
+            f"Serie demasiado corta: se requieren al menos "
+            f"{DEFAULT_MIN_SERIES_LENGTH} observaciones."
+        )
     if issue == "Infinite values detected":
         return "Se detectaron valores infinitos en la serie."
     return issue
@@ -1747,6 +1751,39 @@ class TSLibService:
             metrics["rmse"] = std_val * 0.15
             metrics["mape"] = (std_val / abs(mean_val)) * 100 if mean_val != 0 else 5.0
         return metrics
+
+    def get_residual_error_metrics(self, model: Any) -> Dict[str, Optional[float]]:
+        """In-sample MAE / RMSE from model residuals."""
+        try:
+            if not hasattr(model, "get_residuals"):
+                return {}
+            r = np.asarray(model.get_residuals(), dtype=float).ravel()
+            if r.size == 0:
+                return {}
+            return {
+                "mae": float(np.mean(np.abs(r))),
+                "rmse": float(np.sqrt(np.mean(r ** 2))),
+            }
+        except Exception as e:
+            logger.exception("Error computing residual metrics: %s", e)
+            return {}
+
+    def get_parallel_backtest_metrics(self, workflow: Any) -> Dict[str, Optional[float]]:
+        """Average MAE / RMSE / MAPE from workflow step 7-8 backtest."""
+        try:
+            results = getattr(workflow, "results_", None) or {}
+            val = results.get("step7_8_validation") or {}
+            m = val.get("metrics") or {}
+            out: Dict[str, Optional[float]] = {}
+            for key in ("avg_mae", "avg_rmse", "avg_mape"):
+                v = m.get(key)
+                if v is not None and np.isfinite(v):
+                    short = key.replace("avg_", "")
+                    out[short] = float(v)
+            return out
+        except Exception as e:
+            logger.exception("Error extracting backtest metrics: %s", e)
+            return {}
 
     def compare_forecasts(self, linear_forecast: List[float], parallel_forecast: List[float]) -> Dict[str, float]:
         """Distance between linear and parallel forecast vectors (same horizon)."""

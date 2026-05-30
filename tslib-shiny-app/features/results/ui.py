@@ -18,14 +18,24 @@ def render_results_ui() -> ui.Tag:
             ),
             # Metrics
             ui.div(
-                ui.tags.h5("Métricas de evaluación:"),
+                ui.tags.h5("Métricas de evaluación (tradicional vs paralelo):"),
                 ui.output_ui("metrics_cards"),
                 class_="mb-4"
             ),
             ui.div(
-                ui.tags.h5("Tiempos de ejecución:"),
+                ui.tags.h5("Métricas de error por modelo:"),
                 ui.tags.p(
-                    "Barras interactivas (zoom). ARIMA, AR, MA y ARMA: lineal, paralelo total, warm-up Spark y distribución del DataFrame de tareas; otros modelos: lineal vs paralelo.",
+                    "MAE / RMSE / MAPE de cada ruta por separado (no la diferencia entre modelos).",
+                    class_="text-muted small mb-1",
+                ),
+                ui.output_ui("model_error_metrics_cards"),
+                class_="mb-4"
+            ),
+            ui.div(
+                ui.tags.h5("Tiempos de ejecución (secuencial vs paralelo):"),
+                ui.tags.p(
+                    "Barras interactivas (zoom). ARIMA: secuencial vs paralelo Spark; "
+                    "otros modelos: lineal vs paralelo.",
                     class_="text-muted small mb-1",
                 ),
                 output_widget("execution_timing_plot", height="380px"),
@@ -49,11 +59,6 @@ def render_results_ui() -> ui.Tag:
                     ui.tags.h5("Valores del pronóstico:"),
                     ui.output_ui("forecast_table_ui"),
                     class_="mb-4"
-                ),
-                ui.div(
-                    ui.tags.h5("|Diferencia lineal − paralelo| por horizonte:"),
-                    output_widget("forecast_diff_horizon_plot", height="320px"),
-                    class_="mb-4",
                 ),
                 # Diagnostics
                 ui.div(

@@ -784,7 +784,7 @@ class ParallelARIMAWorkflow:
         }
         return results_df
 
-    def _fit_models_parallel_sliding(self, 
+    def _fit_models_parallel_sliding(self,
                                      windows: List[Dict[str, Any]], 
                                      combinations: List[Tuple[int, int, int]]) -> pd.DataFrame:
         """
@@ -2100,7 +2100,7 @@ class ParallelARIMAWorkflow:
         """
         # Find failed windows
         failed_windows = diagnostics_df[diagnostics_df['overall_pass'] == False]['window_id'].tolist()
-        
+
         if len(failed_windows) < 2:
             return False, failed_windows
         
@@ -2338,7 +2338,9 @@ class ParallelARIMAWorkflow:
             step56_key,
             detail=f"ventanas={len(sliding_windows)} combos={len(combinations)}",
         ):
-            sliding_results = self._fit_models_parallel_sliding(sliding_windows, combinations)
+            sliding_results = self._fit_models_parallel_sliding(
+                sliding_windows, combinations
+            )
 
         with tracker.step("step08_global_selection_aicc"):
             best_order, confidence = self._select_global_model(sliding_results)
