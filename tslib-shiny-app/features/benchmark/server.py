@@ -1,4 +1,4 @@
-# Benchmark feature server — ARIMA paralelo vs ARIMA lineal (statsmodels)
+# Benchmark feature server — ARIMA paralelo vs ARIMA lineal (pmdarima auto_arima)
 from __future__ import annotations
 
 import contextlib

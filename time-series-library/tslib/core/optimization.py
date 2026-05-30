@@ -14,6 +14,8 @@ from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 import multiprocessing as mp
 from .base import BaseEstimator
 
+DEFAULT_MLE_RANDOM_SEED = 42
+
 
 class MLEOptimizer(BaseEstimator):
     """
@@ -28,7 +30,8 @@ class MLEOptimizer(BaseEstimator):
                  max_iterations: int = 1000,
                  tolerance: float = 1e-6,
                  bounds: Optional[Dict[str, Tuple[float, float]]] = None,
-                 n_jobs: int = -1):
+                 n_jobs: int = -1,
+                 random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize MLE optimizer
         
@@ -44,12 +47,15 @@ class MLEOptimizer(BaseEstimator):
             Parameter bounds for constrained optimization
         n_jobs : int
             Number of parallel jobs (-1 = all cores, 1 = no parallelization)
+        random_seed : int, optional
+            Seed for initial-parameter RNG (None = non-deterministic global ``np.random``)
         """
         self.method = method
         self.max_iterations = max_iterations
         self.tolerance = tolerance
         self.bounds = bounds or {}
         self.n_jobs = n_jobs if n_jobs > 0 else mp.cpu_count()
+        self.random_seed = random_seed
         self._optimization_result = None
         self._log_likelihood = None
         
@@ -93,6 +99,8 @@ class MLEOptimizer(BaseEstimator):
         p = kwargs.get('p', 0)
         d = kwargs.get('d', 0)
         q = kwargs.get('q', 0)
+        rng_salt = int(kwargs.get('rng_salt', 0))
+        rng = self._rng_for_order(p, d, q, rng_salt)
         
         if p < 0 or q < 0 or d < 0:
             raise ValueError("Model orders must be non-negative")
@@ -117,11 +125,17 @@ class MLEOptimizer(BaseEstimator):
                 print(f"   🔧 Usando búsqueda paralela de parámetros iniciales ({self.n_jobs} cores)")
                 param_ranges = self._get_parameter_ranges(p, q)
                 search_result = self._parallel_parameter_search(
-                    diff_data, model_type, param_ranges, n_samples=50, p=p, q=q
+                    diff_data,
+                    model_type,
+                    param_ranges,
+                    n_samples=50,
+                    p=p,
+                    q=q,
+                    rng=rng,
                 )
                 initial_params = search_result['params']
             else:
-                initial_params = self._get_initial_params(p, q, diff_data)
+                initial_params = self._get_initial_params(p, q, diff_data, rng=rng)
         
         # Set up bounds
         bounds = self._setup_bounds(p, q, param_names)
@@ -231,7 +245,32 @@ class MLEOptimizer(BaseEstimator):
         
         return names
     
-    def _get_initial_params(self, p: int, q: int, data: np.ndarray) -> np.ndarray:
+    def _rng_for_order(
+        self,
+        p: int,
+        d: int,
+        q: int,
+        rng_salt: int = 0,
+    ) -> Optional[np.random.Generator]:
+        """Build a deterministic RNG stream per (p, d, q) fit when ``random_seed`` is set."""
+        if self.random_seed is None:
+            return None
+        seed = (
+            int(self.random_seed)
+            + int(rng_salt) * 1_000_000
+            + int(p) * 10_000
+            + int(d) * 1_000
+            + int(q)
+        ) % (2**32 - 1)
+        return np.random.default_rng(seed)
+
+    def _get_initial_params(
+        self,
+        p: int,
+        q: int,
+        data: np.ndarray,
+        rng: Optional[np.random.Generator] = None,
+    ) -> np.ndarray:
         """
         Get initial parameter values
         
@@ -243,6 +282,8 @@ class MLEOptimizer(BaseEstimator):
             MA order
         data : np.ndarray
             Time series data
+        rng : np.random.Generator, optional
+            Deterministic RNG for AR/MA starting values
             
         Returns:
         --------
@@ -254,11 +295,17 @@ class MLEOptimizer(BaseEstimator):
         
         # Initialize AR parameters with small random values
         for i in range(p):
-            initial_params[i] = np.random.normal(0, 0.1)
+            if rng is not None:
+                initial_params[i] = float(rng.normal(0, 0.1))
+            else:
+                initial_params[i] = np.random.normal(0, 0.1)
         
         # Initialize MA parameters with small random values
         for i in range(q):
-            initial_params[p + i] = np.random.normal(0, 0.1)
+            if rng is not None:
+                initial_params[p + i] = float(rng.normal(0, 0.1))
+            else:
+                initial_params[p + i] = np.random.normal(0, 0.1)
         
         # Initialize variance with sample variance
         initial_params[-1] = np.var(data)
@@ -745,9 +792,14 @@ class MLEOptimizer(BaseEstimator):
         gradient_component = (ll_plus - ll_minus) / (2 * h)
         return gradient_component
     
-    def _parallel_parameter_search(self, data: np.ndarray, model_type: str,
-                                 param_ranges: Dict[str, Tuple[float, float]], 
-                                 n_samples: int = 100, **kwargs) -> Dict[str, Any]:
+    def _parallel_parameter_search(
+        self,
+        data: np.ndarray,
+        model_type: str,
+        param_ranges: Dict[str, Tuple[float, float]],
+        n_samples: int = 100,
+        **kwargs,
+    ) -> Dict[str, Any]:
         """
         Search for good initial parameters using parallel evaluation
         
@@ -769,11 +821,14 @@ class MLEOptimizer(BaseEstimator):
         dict
             Best parameters found
         """
+        rng = kwargs.get('rng')
         if not self._should_parallelize(n_samples, 'objective_evaluation'):
-            return self._sequential_parameter_search(data, model_type, param_ranges, n_samples, **kwargs)
+            return self._sequential_parameter_search(
+                data, model_type, param_ranges, n_samples, rng=rng, **kwargs
+            )
         
         # Generar muestras de parámetros
-        param_samples = self._generate_parameter_samples(param_ranges, n_samples)
+        param_samples = self._generate_parameter_samples(param_ranges, n_samples, rng=rng)
         
         # Evaluar en paralelo
         log_likelihoods = self._parallel_objective_evaluation(
@@ -791,13 +846,19 @@ class MLEOptimizer(BaseEstimator):
             'all_likelihoods': log_likelihoods
         }
     
-    def _sequential_parameter_search(self, data: np.ndarray, model_type: str,
-                                   param_ranges: Dict[str, Tuple[float, float]], 
-                                   n_samples: int = 100, **kwargs) -> Dict[str, Any]:
+    def _sequential_parameter_search(
+        self,
+        data: np.ndarray,
+        model_type: str,
+        param_ranges: Dict[str, Tuple[float, float]],
+        n_samples: int = 100,
+        **kwargs,
+    ) -> Dict[str, Any]:
         """
         Sequential parameter search (fallback method)
         """
-        param_samples = self._generate_parameter_samples(param_ranges, n_samples)
+        rng = kwargs.get('rng')
+        param_samples = self._generate_parameter_samples(param_ranges, n_samples, rng=rng)
         log_likelihoods = []
         
         for params in param_samples:
@@ -833,8 +894,12 @@ class MLEOptimizer(BaseEstimator):
             'all_likelihoods': log_likelihoods
         }
     
-    def _generate_parameter_samples(self, param_ranges: Dict[str, Tuple[float, float]], 
-                                  n_samples: int) -> list:
+    def _generate_parameter_samples(
+        self,
+        param_ranges: Dict[str, Tuple[float, float]],
+        n_samples: int,
+        rng: Optional[np.random.Generator] = None,
+    ) -> list:
         """
         Generate random parameter samples within given ranges
         
@@ -844,6 +909,8 @@ class MLEOptimizer(BaseEstimator):
             Parameter ranges
         n_samples : int
             Number of samples to generate
+        rng : np.random.Generator, optional
+            Deterministic RNG for uniform starting values
             
         Returns:
         --------
@@ -858,7 +925,10 @@ class MLEOptimizer(BaseEstimator):
             params = np.zeros(n_params)
             for i, name in enumerate(param_names):
                 low, high = param_ranges[name]
-                params[i] = np.random.uniform(low, high)
+                if rng is not None:
+                    params[i] = float(rng.uniform(low, high))
+                else:
+                    params[i] = np.random.uniform(low, high)
             samples.append(params)
         
         return samples

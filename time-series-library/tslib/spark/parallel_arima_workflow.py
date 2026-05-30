@@ -23,6 +23,8 @@ from typing import Dict, Any, Optional, Tuple, List, Union, Literal
 from scipy import stats
 import warnings
 
+from ..utils.timing_tracker import TimingTracker
+
 # Import Spark components
 try:
     from pyspark.sql import SparkSession, DataFrame
@@ -40,7 +42,7 @@ except ImportError:
 # Import TSLib components
 from ..core.stationarity import StationarityAnalyzer
 from ..core.arima import ARIMAProcess
-from ..core.optimization import MLEOptimizer
+from ..core.optimization import DEFAULT_MLE_RANDOM_SEED
 from ..preprocessing.transformations import LogTransformer
 from ..metrics.evaluation import InformationCriteria, ForecastMetrics, ResidualAnalyzer
 from ..utils.checks import check_spark_availability
@@ -106,49 +108,56 @@ class ParallelARIMAWorkflow:
                  master: Optional[str] = None,
                  app_name: Optional[str] = None,
                  verbose: bool = True,
-                 grid_mode: Literal["auto_n", "acf_pacf", "manual"] = "auto_n",
+                 grid_mode: Literal["auto_n", "acf_pacf", "manual"] = "acf_pacf",
                  manual_max_p: Optional[int] = None,
                  manual_max_q: Optional[int] = None,
                  d_max: int = 2,
                  acf_pacf_alpha: float = 0.05,
                  acf_pacf_max_lag: Optional[int] = None,
                  full_sample_reconcile: bool = True,
-                 full_sample_reconcile_top_k: int = 15):
-        """Initialize parallel ARIMA workflow"""
+                 full_sample_reconcile_top_k: int = 15,
+                 execution_mode: Literal["spark", "sequential"] = "spark",
+                 random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
+        """Initialize ARIMA workflow (Spark distributed or sequential driver)."""
         
-        if not check_spark_availability():
-            from .ensure import DISTRIBUTED_REQUIRES_SPARK
-
-            raise ImportError(DISTRIBUTED_REQUIRES_SPARK)
-        
+        if execution_mode not in ("spark", "sequential"):
+            raise ValueError("execution_mode must be 'spark' or 'sequential'")
+        self._execution_mode = execution_mode
         self.verbose = verbose
         self.fitted_ = False
         
-        # Initialize or validate Spark session (required for distributed workflow)
-        if spark_session is None:
-            cfg = dict(spark_config if spark_config is not None else get_optimized_spark_config(1000))
-            cfg['spark.sql.execution.arrow.pyspark.enabled'] = 'false'
-            self.spark = ensure_spark_session(
-                spark_session=None,
-                spark_config=cfg,
-                master=master,
-                app_name=app_name or 'TSLib-ParallelARIMAWorkflow',
-                register_global=True,
-            )
-            self._owns_spark = True
+        if execution_mode == "spark":
+            if not check_spark_availability():
+                from .ensure import DISTRIBUTED_REQUIRES_SPARK
+
+                raise ImportError(DISTRIBUTED_REQUIRES_SPARK)
+            if spark_session is None:
+                cfg = dict(spark_config if spark_config is not None else get_optimized_spark_config(1000))
+                cfg['spark.sql.execution.arrow.pyspark.enabled'] = 'false'
+                self.spark = ensure_spark_session(
+                    spark_session=None,
+                    spark_config=cfg,
+                    master=master,
+                    app_name=app_name or 'TSLib-ParallelARIMAWorkflow',
+                    register_global=True,
+                )
+                self._owns_spark = True
+            else:
+                self.spark = ensure_spark_session(
+                    spark_session=spark_session,
+                    spark_config=None,
+                    master=None,
+                    app_name=None,
+                    register_global=True,
+                )
+                self._owns_spark = False
+                try:
+                    self.spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "false")
+                except Exception:
+                    pass
         else:
-            self.spark = ensure_spark_session(
-                spark_session=spark_session,
-                spark_config=None,
-                master=None,
-                app_name=None,
-                register_global=True,
-            )
+            self.spark = None
             self._owns_spark = False
-            try:
-                self.spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "false")
-            except Exception:
-                pass
         
         # Initialize components
         self._stationarity_analyzer = StationarityAnalyzer()
@@ -193,15 +202,36 @@ class ParallelARIMAWorkflow:
         self._acf_pacf_max_lag = acf_pacf_max_lag
         self._full_sample_reconcile = bool(full_sample_reconcile)
         self._full_sample_reconcile_top_k = max(1, int(full_sample_reconcile_top_k))
+        self._random_seed = random_seed
 
         if self.verbose:
-            print("✓ ParallelARIMAWorkflow initialized")
-            print(f"  Spark session: {'Created' if self._owns_spark else 'Provided'}")
+            label = (
+                "SequentialARIMAWorkflow"
+                if self._execution_mode == "sequential"
+                else "ParallelARIMAWorkflow"
+            )
+            print(f"✓ {label} initialized")
+            if self._execution_mode == "spark":
+                print(f"  Spark session: {'Created' if self._owns_spark else 'Provided'}")
+            else:
+                print("  Execution: sequential (driver, no Spark)")
             print(f"  grid_mode: {self._grid_mode}, d_max: {self._d_max}")
             print(
                 f"  full_sample_reconcile: {self._full_sample_reconcile} "
                 f"(top_k={self._full_sample_reconcile_top_k})"
             )
+            print(f"  random_seed: {self._random_seed}")
+    
+    def _make_arima_process(self, p: int, d: int, q: int) -> ARIMAProcess:
+        """Build ARIMAProcess with workflow MLE seed for reproducible fits."""
+        return ARIMAProcess(
+            ar_order=int(p),
+            diff_order=int(d),
+            ma_order=int(q),
+            trend="c",
+            n_jobs=1,
+            random_seed=self._random_seed,
+        )
     
     def __del__(self):
         """Cleanup Spark resources if we own the session"""
@@ -376,50 +406,11 @@ class ParallelARIMAWorkflow:
     
     def _determine_parameter_ranges(self, n_obs: int) -> Dict[str, int]:
         """
-        Determine parameter ranges based on dataset size
-        
-        Automatic configuration without depending on system memory:
-        - Small (<500): max_p=3, max_q=3, 3-5 sliding windows
-        - Medium (500-2000): max_p=5, max_q=5, 5-10 sliding windows
-        - Large (>2000): max_p=5, max_q=5, 10-20 sliding windows
-        
-        Parameters:
-        -----------
-        n_obs : int
-            Number of observations in dataset
-            
-        Returns:
-        --------
-        config : dict
-            Configuration parameters
+        Determine parameter ranges based on dataset size (shared ``arima_auto_n_config``).
         """
-        if n_obs < 500:
-            # Small dataset
-            config = {
-                'max_p': 3,
-                'max_q': 3,
-                'num_sliding_windows': max(3, min(5, n_obs // 100)),
-                'num_fixed_windows': max(3, n_obs // 150),
-                'overlap_sliding': 0.3
-            }
-        elif n_obs < 2000:
-            # Medium dataset
-            config = {
-                'max_p': 5,
-                'max_q': 5,
-                'num_sliding_windows': max(5, min(10, n_obs // 150)),
-                'num_fixed_windows': max(4, n_obs // 200),
-                'overlap_sliding': 0.2
-            }
-        else:
-            # Large dataset
-            config = {
-                'max_p': 5,
-                'max_q': 5,
-                'num_sliding_windows': max(10, min(20, n_obs // 150)),
-                'num_fixed_windows': max(5, n_obs // 250),
-                'overlap_sliding': 0.15
-            }
+        from ..models.arima_grid_bounds import arima_auto_n_config
+
+        config = dict(arima_auto_n_config(int(n_obs)))
         
         if self.verbose:
             print("\n" + "="*70)
@@ -627,7 +618,8 @@ class ParallelARIMAWorkflow:
                          data: np.ndarray, 
                          p: int, 
                          d: int, 
-                         q: int) -> Dict[str, Any]:
+                         q: int,
+                         rng_salt: int = 0) -> Dict[str, Any]:
         """
         Fit a single ARIMA model to data
         
@@ -657,17 +649,11 @@ class ParallelARIMAWorkflow:
                 }
             
             # Fit ARIMA model
-            model = ARIMAProcess(
-                ar_order=p,
-                diff_order=d,
-                ma_order=q,
-                trend='c',
-                n_jobs=1  # No nested parallelization
-            )
+            model = self._make_arima_process(p, d, q)
             
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                model.fit(data)
+                model.fit(data, rng_salt=int(rng_salt))
             
             # Extract parameters
             params = model._fitted_params
@@ -710,26 +696,114 @@ class ParallelARIMAWorkflow:
                 'aicc': np.inf
             }
     
+    def _fit_models_sequential_sliding(
+        self,
+        windows: List[Dict[str, Any]],
+        combinations: List[Tuple[int, int, int]],
+    ) -> pd.DataFrame:
+        """Step 5: fit all (window × order) on the driver (T_secuencial, no Spark)."""
+        if self.verbose:
+            print("\n" + "=" * 70)
+            print("STEP 5: Sequential Fitting (driver)")
+            print("=" * 70)
+            print(f"  Windows: {len(windows)}")
+            print(f"  Combinations: {len(combinations)}")
+            print(f"  Total fits: {len(windows) * len(combinations)}")
+
+        if not windows:
+            raise ValueError("Sequential ARIMA sliding fit has no sliding windows.")
+        if not combinations:
+            raise ValueError("Sequential ARIMA sliding fit has no (p,d,q) combinations.")
+
+        rows: List[Dict[str, Any]] = []
+        t0 = time.perf_counter()
+        for window in windows:
+            wid = int(window["window_id"])
+            wdata = np.asarray(window["data"], dtype=float)
+            for p, d, q in combinations:
+                fit = self._fit_single_model(
+                    wdata, int(p), int(d), int(q), rng_salt=wid
+                )
+                if fit.get("success"):
+                    rows.append(
+                        {
+                            "window_id": wid,
+                            "p": int(p),
+                            "d": int(d),
+                            "q": int(q),
+                            "success": True,
+                            "aicc": float(fit["aicc"]),
+                            "aic": float(fit.get("aic", np.nan)),
+                            "bic": float(fit.get("bic", np.nan)),
+                            "log_likelihood": float(fit.get("log_likelihood", np.nan)),
+                            "phi": list(fit.get("phi") or []),
+                            "theta": list(fit.get("theta") or []),
+                            "c": float(fit.get("c", 0.0)),
+                            "sigma2": float(fit.get("sigma2", 0.0)),
+                            "error": "",
+                        }
+                    )
+                else:
+                    rows.append(
+                        {
+                            "window_id": wid,
+                            "p": int(p),
+                            "d": int(d),
+                            "q": int(q),
+                            "success": False,
+                            "aicc": np.inf,
+                            "aic": np.inf,
+                            "bic": np.inf,
+                            "log_likelihood": np.nan,
+                            "phi": [],
+                            "theta": [],
+                            "c": 0.0,
+                            "sigma2": 0.0,
+                            "error": str(fit.get("error", "fit failed"))[:200],
+                        }
+                    )
+
+        elapsed = float(time.perf_counter() - t0)
+        self.spark_timing_["step06_07_sequential_sliding_fit_s"] = elapsed
+        results_df = pd.DataFrame(rows)
+        num_success = int(results_df["success"].sum()) if len(results_df) else 0
+        num_total = len(results_df)
+        if self.verbose:
+            total_fits = len(windows) * len(combinations)
+            print(f"  ⏱️  Sequential fits: {elapsed:.2f}s")
+            print(f"     Throughput: {total_fits / max(elapsed, 1e-9):.1f} ajustes/segundo")
+            print(f"  ✓ Completed: {num_success}/{num_total} models fitted successfully")
+
+        self.results_["step4_5_sliding_fitting"] = {
+            "results_df": results_df,
+            "num_windows": len(windows),
+            "num_combinations": len(combinations),
+            "num_success": num_success,
+            "num_total": num_total,
+            "execution": "sequential",
+        }
+        return results_df
+
     def _fit_models_parallel_sliding(self, 
                                      windows: List[Dict[str, Any]], 
                                      combinations: List[Tuple[int, int, int]]) -> pd.DataFrame:
         """
-        Fit all model combinations across all windows using Spark
-        
-        This is the main parallelization step.
-        
+        Fit all model combinations across all windows (Spark or sequential driver).
+
         Parameters:
         -----------
         windows : list of dicts
             Sliding windows
         combinations : list of tuples
             (p, d, q) combinations to test
-            
+
         Returns:
         --------
         results_df : pandas DataFrame
             Results for all windows and combinations
         """
+        if self._execution_mode == "sequential":
+            return self._fit_models_sequential_sliding(windows, combinations)
         if self.verbose:
             print("\n" + "="*70)
             print("STEP 5: Parallel Fitting with Spark")
@@ -751,6 +825,7 @@ class ParallelARIMAWorkflow:
         # One Spark row per window; (p,d,q) grid in UDF closure to keep task size small.
         combo_flat = tuple(x for p, d, q in combinations for x in (p, d, q))
         ncomb = len(combinations)
+        random_seed = self._random_seed
 
         tasks_list = [
             {
@@ -781,7 +856,13 @@ class ParallelARIMAWorkflow:
             _ = tasks_df.count()
         except Exception:
             pass
-        self.spark_timing_["tasks_dataframe_distribute_s"] = float(time.perf_counter() - td0)
+        self.spark_timing_["step06a_spark_task_df_distribute_s"] = float(
+            time.perf_counter() - td0
+        )
+        # Legacy key kept for UI / docs
+        self.spark_timing_["tasks_dataframe_distribute_s"] = self.spark_timing_[
+            "step06a_spark_task_df_distribute_s"
+        ]
 
         if self.verbose:
             sc = self.spark.sparkContext
@@ -874,11 +955,12 @@ class ParallelARIMAWorkflow:
                                 ma_order=q,
                                 trend="c",
                                 n_jobs=1,
+                                random_seed=random_seed,
                             )
 
                             with warnings.catch_warnings():
                                 warnings.simplefilter("ignore")
-                                model.fit(window_data)
+                                model.fit(window_data, rng_salt=int(window_id))
 
                             params = model._fitted_params
 
@@ -946,21 +1028,13 @@ class ParallelARIMAWorkflow:
             if results:
                 yield pd.DataFrame(results)
         if self.verbose:
-            print(f"  🚀 Iniciando ejecución paralela...")
-            start_time = time.time()
+            print("  🚀 Iniciando ejecución paralela...")
 
-        # Apply function using mapInPandas (processes each partition)
+        t_map0 = time.perf_counter()
         results_spark = tasks_df.mapInPandas(fit_models_map, schema=output_schema)
-        if self.verbose:
-            elapsed = time.time() - start_time
-            total_fits = len(windows) * ncomb
-            print(f"  ⏱️  Ejecución completada en {elapsed:.2f}s")
-            print(f"     Throughput: {total_fits / max(elapsed, 1e-9):.1f} ajustes/segundo")
-        # Convert to pandas (Arrow is already disabled for NumPy compatibility)
         try:
             results_df = results_spark.toPandas()
         except Exception as e:
-            # Fallback: collect rows manually
             if self.verbose:
                 print(f"  Warning: Pandas conversion failed, using fallback method: {str(e)[:50]}")
             results_rows = results_spark.collect()
@@ -983,14 +1057,20 @@ class ParallelARIMAWorkflow:
                     'error': row.error if row.error else ''
                 })
             results_df = pd.DataFrame(results_list)
-        
-        # Count successes
-        num_success = results_df['success'].sum()
+
+        elapsed_map = float(time.perf_counter() - t_map0)
+        self.spark_timing_["step06b_spark_mapInPandas_collect_s"] = elapsed_map
+        total_fits = len(windows) * ncomb
+        if self.verbose:
+            print(f"  ⏱️  mapInPandas + collect: {elapsed_map:.2f}s")
+            print(f"     Throughput: {total_fits / max(elapsed_map, 1e-9):.1f} ajustes/segundo")
+
+        num_success = results_df["success"].sum()
         num_total = len(results_df)
-        
+
         if self.verbose:
             print(f"  ✓ Completed: {num_success}/{num_total} models fitted successfully")
-            print(f"  Success rate: {100*num_success/num_total:.1f}%")
+            print(f"  Success rate: {100 * num_success / num_total:.1f}%")
         
         # Store results
         self.results_['step4_5_sliding_fitting'] = {
@@ -1150,16 +1230,10 @@ class ParallelARIMAWorkflow:
         for t in candidates:
             p, d, q = t
             try:
-                model = ARIMAProcess(
-                    ar_order=p,
-                    diff_order=d,
-                    ma_order=q,
-                    trend="c",
-                    n_jobs=1,
-                )
+                model = self._make_arima_process(p, d, q)
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    model.fit(data)
+                    model.fit(data, rng_salt=5000)
                 fp = model._fitted_params
                 aic = fp.get("aic")
                 bic = fp.get("bic")
@@ -1309,6 +1383,123 @@ class ParallelARIMAWorkflow:
     # STEP 8: Backtesting with Fixed Windows
     # =========================================================================
     
+    def _backtest_fixed_windows_sequential(
+        self,
+        windows: List[Dict[str, Any]],
+        order: Tuple[int, int, int],
+    ) -> pd.DataFrame:
+        """Step 8: backtest fixed windows on the driver (no Spark)."""
+        p, d, q = order
+        if self.verbose:
+            print("\n" + "=" * 70)
+            print("STEP 8: Backtesting with Fixed Windows (sequential)")
+            print("=" * 70)
+            print(f"  Model: ARIMA{order}")
+            print(f"  Windows: {len(windows)}")
+
+        rows_out: List[Dict[str, Any]] = []
+        t0 = time.perf_counter()
+        for window in windows:
+            wid = int(window["window_id"])
+            train_data = np.asarray(window["train_data"], dtype=float)
+            test_data = np.asarray(window["test_data"], dtype=float)
+            ts_tr = int(window["train_size"])
+            ts_te = int(window["test_size"])
+            try:
+                model = self._make_arima_process(p, d, q)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    model.fit(train_data, rng_salt=2000 + wid)
+                params = model._fitted_params
+                phi = [float(params["parameters"].get(f"phi_{i+1}", 0.0)) for i in range(p)]
+                theta = [
+                    float(params["parameters"].get(f"theta_{i+1}", 0.0)) for i in range(q)
+                ]
+                c = float(model.constant if hasattr(model, "constant") else 0.0)
+                sigma2 = float(params["parameters"].get("sigma2", 0.0))
+                predictions = model.predict(steps=len(test_data))
+                mae = float(ForecastMetrics.mae(test_data, predictions))
+                rmse = float(ForecastMetrics.rmse(test_data, predictions))
+                mape = float(ForecastMetrics.mape(test_data, predictions))
+                rows_out.append(
+                    {
+                        "window_id": wid,
+                        "p": p,
+                        "d": d,
+                        "q": q,
+                        "success": True,
+                        "mae": mae,
+                        "rmse": rmse,
+                        "mape": mape,
+                        "phi": phi,
+                        "theta": theta,
+                        "c": c,
+                        "sigma2": sigma2,
+                        "train_size": ts_tr,
+                        "test_size": ts_te,
+                        "error": "",
+                    }
+                )
+            except Exception as e:
+                rows_out.append(
+                    {
+                        "window_id": wid,
+                        "p": p,
+                        "d": d,
+                        "q": q,
+                        "success": False,
+                        "mae": np.nan,
+                        "rmse": np.nan,
+                        "mape": np.nan,
+                        "phi": [],
+                        "theta": [],
+                        "c": np.nan,
+                        "sigma2": np.nan,
+                        "train_size": ts_tr,
+                        "test_size": ts_te,
+                        "error": str(e)[:500],
+                    }
+                )
+
+        elapsed = float(time.perf_counter() - t0)
+        self.spark_timing_["step10_backtest_sequential_s"] = elapsed
+        results_df = (
+            pd.DataFrame(rows_out)
+            if rows_out
+            else pd.DataFrame(
+                columns=[
+                    "window_id", "p", "d", "q", "success", "mae", "rmse", "mape",
+                    "phi", "theta", "c", "sigma2", "train_size", "test_size", "error",
+                ]
+            )
+        )
+        if "success" in results_df.columns:
+            results_df["success"] = results_df["success"].astype(bool)
+        results_df = results_df.sort_values("window_id").reset_index(drop=True)
+        successful = results_df[results_df["success"]] if len(results_df) else results_df
+        if self.verbose and len(results_df):
+            print(f"  ⏱️  Backtesting (sequential): {elapsed:.2f}s")
+            if len(successful) > 0:
+                print(f"  ✓ Completed: {len(successful)}/{len(results_df)} windows")
+                print(f"  Average MAE: {successful['mae'].mean():.4f}")
+                print(f"  Average RMSE: {successful['rmse'].mean():.4f}")
+                print(f"  Average MAPE: {successful['mape'].mean():.2f}%")
+            else:
+                print("  ✗ All windows failed")
+
+        self.results_["step7_8_validation"] = {
+            "results_df": results_df,
+            "num_windows": len(windows),
+            "num_success": int(results_df["success"].sum()) if "success" in results_df.columns else 0,
+            "metrics": {
+                "avg_mae": float(successful["mae"].mean()) if len(successful) > 0 else np.nan,
+                "avg_rmse": float(successful["rmse"].mean()) if len(successful) > 0 else np.nan,
+                "avg_mape": float(successful["mape"].mean()) if len(successful) > 0 else np.nan,
+            },
+            "execution": "sequential",
+        }
+        return results_df
+
     def _backtest_fixed_windows(self,
                                 windows: List[Dict[str, Any]],
                                 order: Tuple[int, int, int]) -> pd.DataFrame:
@@ -1318,6 +1509,9 @@ class ParallelARIMAWorkflow:
         Refits model on each window's training set and evaluates on test set.
         Calculates MAE, RMSE, MAPE metrics.
         """
+        if self._execution_mode == "sequential":
+            return self._backtest_fixed_windows_sequential(windows, order)
+
         if self.verbose:
             print("\n" + "="*70)
             print("STEP 8: Backtesting with Fixed Windows (Spark)")
@@ -1357,6 +1551,7 @@ class ParallelARIMAWorkflow:
             )
 
         tasks_pandas = pd.DataFrame(tasks_list)
+        random_seed = self._random_seed
         from pyspark.sql.types import StructType, StructField, IntegerType, DoubleType, ArrayType, StringType, BooleanType
 
         schema_in = StructType(
@@ -1433,10 +1628,11 @@ class ParallelARIMAWorkflow:
                             ma_order=qq,
                             trend="c",
                             n_jobs=1,
+                            random_seed=random_seed,
                         )
                         with warnings.catch_warnings():
                             warnings.simplefilter("ignore")
-                            model.fit(train_data)
+                            model.fit(train_data, rng_salt=2000 + wid)
                         params = model._fitted_params
                         phi = [float(params["parameters"].get(f"phi_{i+1}", 0.0)) for i in range(pp)]
                         theta = [float(params["parameters"].get(f"theta_{i+1}", 0.0)) for i in range(qq)]
@@ -1534,6 +1730,126 @@ class ParallelARIMAWorkflow:
     # STEP 9: Residual Diagnostics
     # =========================================================================
     
+    def _diagnose_residuals_sequential(
+        self,
+        fixed_windows: List[Dict[str, Any]],
+        order: Tuple[int, int, int],
+    ) -> pd.DataFrame:
+        """Step 9: residual diagnostics on the driver (no Spark)."""
+        p, d, q = order
+        sig_level = float(self._config["significance_level"])
+        if self.verbose:
+            print("\n" + "=" * 70)
+            print("STEP 9: Residual Diagnostics (sequential)")
+            print("=" * 70)
+
+        rows_out: List[Dict[str, Any]] = []
+        t0 = time.perf_counter()
+        for window in fixed_windows:
+            wid = int(window["window_id"])
+            train_data = np.asarray(window["train_data"], dtype=float)
+            try:
+                model = self._make_arima_process(p, d, q)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    model.fit(train_data, rng_salt=2000 + wid)
+                residuals = model.get_residuals()
+                fitted_values = model.get_fitted_values()
+                analyzer = ResidualAnalyzer()
+                residual_analysis = analyzer.analyze(residuals, fitted_values)
+                acf_test = residual_analysis["autocorrelation_tests"]
+                ljung_box = residual_analysis["ljung_box_test"]
+                ljung_box_pass = float(ljung_box["p_value"]) > sig_level
+                acf_autocorrs = acf_test["autocorrelations"]
+                n = len(residuals)
+                conf_bound = 1.96 / np.sqrt(max(n, 1))
+                significant_acf_peaks = sum(
+                    1 for ac in acf_autocorrs if abs(ac) > conf_bound
+                )
+                acf_pass = significant_acf_peaks <= 2
+                rows_out.append(
+                    {
+                        "window_id": wid,
+                        "p": p,
+                        "d": d,
+                        "q": q,
+                        "ljung_box_statistic": float(ljung_box["statistic"]),
+                        "ljung_box_p_value": float(ljung_box["p_value"]),
+                        "ljung_box_pass": bool(ljung_box_pass),
+                        "acf_significant_peaks": int(significant_acf_peaks),
+                        "acf_pass": bool(acf_pass),
+                        "overall_pass": bool(ljung_box_pass and acf_pass),
+                        "residuals_mean": float(residual_analysis["basic_stats"]["mean"]),
+                        "residuals_std": float(residual_analysis["basic_stats"]["std"]),
+                        "success": True,
+                        "error": "",
+                    }
+                )
+            except Exception as e:
+                rows_out.append(
+                    {
+                        "window_id": wid,
+                        "p": p,
+                        "d": d,
+                        "q": q,
+                        "ljung_box_statistic": np.nan,
+                        "ljung_box_p_value": np.nan,
+                        "ljung_box_pass": False,
+                        "acf_significant_peaks": -1,
+                        "acf_pass": False,
+                        "overall_pass": False,
+                        "residuals_mean": np.nan,
+                        "residuals_std": np.nan,
+                        "success": False,
+                        "error": str(e)[:500],
+                    }
+                )
+
+        elapsed = float(time.perf_counter() - t0)
+        self.spark_timing_["step11_residual_diagnostics_sequential_s"] = elapsed
+        diagnostics_df = (
+            pd.DataFrame(rows_out)
+            if rows_out
+            else pd.DataFrame(
+                columns=[
+                    "window_id", "p", "d", "q",
+                    "ljung_box_statistic", "ljung_box_p_value", "ljung_box_pass",
+                    "acf_significant_peaks", "acf_pass", "overall_pass",
+                    "residuals_mean", "residuals_std", "success", "error",
+                ]
+            )
+        )
+        for col in ("success", "ljung_box_pass", "acf_pass", "overall_pass"):
+            if col in diagnostics_df.columns:
+                diagnostics_df[col] = diagnostics_df[col].astype(bool)
+        diagnostics_df = diagnostics_df.sort_values("window_id").reset_index(drop=True)
+
+        overall_pass_rate = 0.0
+        ljung_box_pass_rate = 0.0
+        acf_pass_rate = 0.0
+        successful = diagnostics_df[diagnostics_df["success"]] if len(diagnostics_df) else diagnostics_df
+        if len(successful) > 0:
+            overall_pass_rate = successful["overall_pass"].sum() / len(successful)
+            ljung_box_pass_rate = successful["ljung_box_pass"].sum() / len(successful)
+            acf_pass_rate = successful["acf_pass"].sum() / len(successful)
+        if self.verbose:
+            print(f"  ⏱️  Diagnostics (sequential): {elapsed:.2f}s")
+            if len(successful) > 0:
+                print(f"  ✓ Completed: {len(successful)}/{len(diagnostics_df)} windows")
+                print(f"  Overall pass rate: {overall_pass_rate * 100:.1f}%")
+
+        self.results_["step9_diagnostics"] = {
+            "diagnostics_df": diagnostics_df,
+            "num_windows": len(fixed_windows),
+            "pass_rates": {
+                "overall": float(overall_pass_rate),
+                "ljung_box": float(ljung_box_pass_rate),
+                "acf": float(acf_pass_rate),
+            },
+            "execution": "sequential",
+        }
+        return diagnostics_df
+
     def _diagnose_residuals(
         self,
         fixed_windows: List[Dict[str, Any]],
@@ -1544,6 +1860,9 @@ class ParallelARIMAWorkflow:
 
         Analyzes residuals, ACF of residuals, and Ljung-Box test.
         """
+        if self._execution_mode == "sequential":
+            return self._diagnose_residuals_sequential(fixed_windows, order)
+
         if self.verbose:
             print("\n" + "="*70)
             print("STEP 9: Residual Diagnostics (Spark)")
@@ -1581,6 +1900,7 @@ class ParallelARIMAWorkflow:
             )
 
         tasks_pandas = pd.DataFrame(tasks_list)
+        random_seed = self._random_seed
         from pyspark.sql.types import (
             StructType,
             StructField,
@@ -1657,10 +1977,11 @@ class ParallelARIMAWorkflow:
                             ma_order=qq,
                             trend="c",
                             n_jobs=1,
+                            random_seed=random_seed,
                         )
                         with warnings.catch_warnings():
                             warnings.simplefilter("ignore")
-                            model.fit(train_data)
+                            model.fit(train_data, rng_salt=2000 + wid)
                         residuals = model.get_residuals()
                         fitted_values = model.get_fitted_values()
                         analyzer = ResidualAnalyzer()
@@ -1823,10 +2144,10 @@ class ParallelARIMAWorkflow:
         
         # Fit current model to get baseline AICc
         try:
-            base_model = ARIMAProcess(p, d, q, trend='c', n_jobs=1)
+            base_model = self._make_arima_process(p, d, q)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                base_model.fit(data)
+                base_model.fit(data, rng_salt=6000)
             
             base_params = base_model._fitted_params
             n_obs = len(data) - d
@@ -1861,10 +2182,10 @@ class ParallelARIMAWorkflow:
             if test_p == 0 and test_q == 0:
                 continue
             try:
-                test_model = ARIMAProcess(test_p, test_d, test_q, trend='c', n_jobs=1)
+                test_model = self._make_arima_process(test_p, test_d, test_q)
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    test_model.fit(data)
+                    test_model.fit(data, rng_salt=6100)
                 
                 test_params = test_model._fitted_params
                 test_n_params = test_p + test_q + 1
@@ -1948,113 +2269,148 @@ class ParallelARIMAWorkflow:
         self.data_ = data
         n = len(data)
         self.spark_timing_ = {}
+        route = (
+            "secuencial_workflow"
+            if self._execution_mode == "sequential"
+            else "paralelo_workflow"
+        )
+        tracker = TimingTracker(route)
+        tracker.start()
 
-        # Spark executor warm-up (driver schedules minimal job; isolates JVM/executor overhead)
-        tw = time.perf_counter()
+        if self._execution_mode == "spark":
+            with tracker.step("step01_executor_warmup"):
+                try:
+                    self.spark.range(1).count()
+                except Exception:
+                    pass
+
+        if self.verbose:
+            print("\n" + "=" * 70)
+            if self._execution_mode == "sequential":
+                print("SEQUENTIAL ARIMA WORKFLOW - STARTING")
+            else:
+                print("PARALLEL ARIMA WORKFLOW - STARTING")
+            print("=" * 70)
+            print(f"Data: {n} observations")
+            if self._execution_mode == "spark":
+                _sc = self.spark.sparkContext
+                print("🔧 Spark Config:")
+                print(f"   Master: {_sc.master}")
+                print(f"   Cores: {_sc.defaultParallelism}")
+                print(f"   App: {_sc.appName}")
+        
+        with tracker.step("step02_differencing_adf_kpss"):
+            d, log_needed, transformer = self._determine_differencing_order(data)
+        self._log_transformer = transformer
+
+        with tracker.step("step03_working_series"):
+            if log_needed and transformer:
+                working_data = transformer.transform(data)
+            else:
+                working_data = data.copy()
+
+        with tracker.step("step04_grid_pq_acf_pacf", detail=f"grid_mode={self._grid_mode}"):
+            config = self._determine_parameter_ranges(n)
+            config = self._apply_grid_mode_to_config(config, working_data, d, n)
+            self._config.update(config)
+            self._config["grid_mode"] = self._grid_mode
+            self._config["d_max"] = self._d_max
+            self.results_["config"] = {
+                **self._config,
+            }
+            combinations = self._generate_parameter_combinations(
+                d, config["max_p"], config["max_q"]
+            )
+
+        with tracker.step("step05_sliding_windows"):
+            sliding_windows = self._create_sliding_windows(
+                working_data,
+                config["num_sliding_windows"],
+                config["overlap_sliding"],
+            )
+
+        step56_key = (
+            "step06_07_sequential_sliding_fit"
+            if self._execution_mode == "sequential"
+            else "step06_07_spark_sliding_fit"
+        )
+        with tracker.step(
+            step56_key,
+            detail=f"ventanas={len(sliding_windows)} combos={len(combinations)}",
+        ):
+            sliding_results = self._fit_models_parallel_sliding(sliding_windows, combinations)
+
+        with tracker.step("step08_global_selection_aicc"):
+            best_order, confidence = self._select_global_model(sliding_results)
+        if self._full_sample_reconcile:
+            with tracker.step("step08b_full_sample_reconcile"):
+                best_order, confidence = self._reconcile_order_full_sample_aic(
+                    working_data, best_order, confidence
+                )
+        self.order_ = best_order
+
+        with tracker.step("step09_fixed_windows"):
+            fixed_windows = self._create_fixed_windows(
+                working_data,
+                config["num_fixed_windows"],
+            )
+
         try:
-            self.spark.range(1).count()
+            from .runtime_info import log_spark_workflow_windows
+
+            log_spark_workflow_windows(
+                n_obs=n,
+                grid_mode=str(self._grid_mode),
+                d=int(d),
+                max_p=int(config["max_p"]),
+                max_q=int(config["max_q"]),
+                num_sliding_config=int(config["num_sliding_windows"]),
+                num_fixed_config=int(config["num_fixed_windows"]),
+                overlap_sliding=float(config["overlap_sliding"]),
+                sliding_windows_count=len(sliding_windows),
+                fixed_windows_count=len(fixed_windows),
+                num_combinations=len(combinations),
+                execution_mode=self._execution_mode,
+                spark=self.spark,
+                order=tuple(int(x) for x in best_order) if best_order else None,
+            )
         except Exception:
             pass
-        self.spark_timing_["executor_warmup_s"] = float(time.perf_counter() - tw)
-        
-        if self.verbose:
-            _sc = self.spark.sparkContext
-            print("\n" + "="*70)
-            print("PARALLEL ARIMA WORKFLOW - STARTING")
-            print("="*70)
-            print(f"Data: {n} observations")
-            print(f"🔧 Spark Config:")
-            print(f"   Master: {_sc.master}")
-            print(f"   Cores: {_sc.defaultParallelism}")
-            print(f"   App: {_sc.appName}")
-        
-        # STEP 1: Determine differencing order
-        d, log_needed, transformer = self._determine_differencing_order(data)
-        self._log_transformer = transformer
-        
-        if log_needed and transformer:
-            working_data = transformer.transform(data)
-        else:
-            working_data = data.copy()
-        
-        # STEPS 2-3: Determine parameter ranges and generate combinations
-        config = self._determine_parameter_ranges(n)
-        config = self._apply_grid_mode_to_config(config, working_data, d, n)
-        self._config.update(config)
-        self._config["grid_mode"] = self._grid_mode
-        self._config["d_max"] = self._d_max
-        self.results_["config"] = {
-            **self._config,
-        }
-        combinations = self._generate_parameter_combinations(
-            d, config["max_p"], config["max_q"]
-        )
-        
-        # STEP 4: Create sliding windows
-        sliding_windows = self._create_sliding_windows(
-            working_data,
-            config['num_sliding_windows'],
-            config['overlap_sliding']
-        )
-        
-        # STEP 5: Parallel fitting with Spark
-        sliding_results = self._fit_models_parallel_sliding(sliding_windows, combinations)
-        
-        # STEP 6: Select global model (sliding windows + AICc ranks)
-        best_order, confidence = self._select_global_model(sliding_results)
-        # STEP 6b: Reconcile with full-sample AIC on top-K candidates (closer to textbook ARIMA)
-        if self._full_sample_reconcile:
-            best_order, confidence = self._reconcile_order_full_sample_aic(
-                working_data, best_order, confidence
-            )
-        self.order_ = best_order
-        
-        # STEP 7: Create fixed windows for validation
-        fixed_windows = self._create_fixed_windows(
-            working_data,
-            config['num_fixed_windows']
-        )
-        
-        # STEP 8: Backtesting
-        validation_results = self._backtest_fixed_windows(fixed_windows, best_order)
-        
-        # STEP 9: Residual diagnostics
-        diagnostics = self._diagnose_residuals(fixed_windows, best_order)
-        
-        # STEP 10: Check if local adjustment is needed
+
+        with tracker.step("step10_backtest"):
+            validation_results = self._backtest_fixed_windows(fixed_windows, best_order)
+
+        with tracker.step("step11_residual_diagnostics"):
+            diagnostics = self._diagnose_residuals(fixed_windows, best_order)
+
         needs_adjustment, failed_windows = self._check_diagnostic_failures(diagnostics)
-        
+
         if needs_adjustment:
             if self.verbose:
                 print(f"\n  ⚠ Diagnostic failures detected in {len(failed_windows)} windows")
                 print("  Attempting local adjustment...")
-            final_order = self._try_local_adjustment(working_data, best_order)
+            with tracker.step("step12_local_adjustment"):
+                final_order = self._try_local_adjustment(working_data, best_order)
             self.order_ = final_order
         else:
             if self.verbose:
                 print("\n  ✓ Diagnostics passed - no adjustment needed")
             final_order = best_order
-        
-        # Fit final model on all data
+
         if self.verbose:
             print("\n" + "="*70)
             print("FITTING FINAL MODEL")
             print("="*70)
             print(f"  Model: ARIMA{final_order}")
             print("  Fitting on full dataset...")
-        
+
         p, d, q = final_order
-        self._final_model = ARIMAProcess(
-            ar_order=p,
-            diff_order=d,
-            ma_order=q,
-            trend='c',
-            n_jobs=1
-        )
-        
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            self._final_model.fit(working_data)
+        self._final_model = self._make_arima_process(p, d, q)
+
+        with tracker.step("step13_final_mle_full_sample"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                self._final_model.fit(working_data, rng_salt=9000)
         
         # Extract final parameters
         params = self._final_model._fitted_params
@@ -2070,13 +2426,26 @@ class ParallelARIMAWorkflow:
         
         self.fitted_ = True
         self.working_data_ = np.asarray(working_data, dtype=float).copy()
+        tracker_steps = tracker.finish()
+        self.spark_timing_.update(tracker_steps)
+        if "step01_executor_warmup" in self.spark_timing_:
+            self.spark_timing_["executor_warmup_s"] = self.spark_timing_["step01_executor_warmup"]
         self.results_["spark_timing"] = dict(self.spark_timing_)
-        
+        summary_label = (
+            "resumen secuencial (fit workflow)"
+            if self._execution_mode == "sequential"
+            else "resumen paralelo (fit workflow)"
+        )
+        tracker.log_summary_block(summary_label, self.spark_timing_)
+
         if self.verbose:
             print(f"  ✓ Model fitted successfully")
-            print("\n" + "="*70)
-            print("PARALLEL ARIMA WORKFLOW - COMPLETED")
-            print("="*70)
+            print("\n" + "=" * 70)
+            if self._execution_mode == "sequential":
+                print("SEQUENTIAL ARIMA WORKFLOW - COMPLETED")
+            else:
+                print("PARALLEL ARIMA WORKFLOW - COMPLETED")
+            print("=" * 70)
             print(f"  Final model: ARIMA{final_order}")
             print(f"  AIC: {params['aic']:.2f}")
             print(f"  BIC: {params['bic']:.2f}")
@@ -2118,33 +2487,38 @@ class ParallelARIMAWorkflow:
         if steps <= 0:
             raise ValueError("Steps must be positive")
         
+        fc_tracker = TimingTracker("paralelo_forecast")
+        fc_tracker.start()
+
         if self.verbose:
             print(f"\nGenerating {steps}-step forecast...")
-        
-        # Generate predictions
-        if return_conf_int:
-            predictions, conf_int = self._final_model.predict(
-                steps=steps,
-                return_conf_int=True
-            )
-            
-            # Transform back if log transform was applied
-            if self._log_transformer is not None:
-                predictions = self._log_transformer.inverse_transform(predictions)
-                conf_int = (
-                    self._log_transformer.inverse_transform(conf_int[0]),
-                    self._log_transformer.inverse_transform(conf_int[1])
+
+        with fc_tracker.step("step14_predict"):
+            if return_conf_int:
+                predictions, conf_int = self._final_model.predict(
+                    steps=steps,
+                    return_conf_int=True,
                 )
-            
+                if self._log_transformer is not None:
+                    predictions = self._log_transformer.inverse_transform(predictions)
+                    conf_int = (
+                        self._log_transformer.inverse_transform(conf_int[0]),
+                        self._log_transformer.inverse_transform(conf_int[1]),
+                    )
+            else:
+                predictions = self._final_model.predict(steps=steps)
+                if self._log_transformer is not None:
+                    predictions = self._log_transformer.inverse_transform(predictions)
+                conf_int = None
+
+        fc_times = fc_tracker.finish()
+        self.spark_timing_.update(fc_times)
+        if hasattr(self, "results_") and isinstance(self.results_, dict):
+            self.results_.setdefault("spark_timing", {}).update(fc_times)
+
+        if return_conf_int:
             return predictions, conf_int
-        else:
-            predictions = self._final_model.predict(steps=steps)
-            
-            # Transform back if log transform was applied
-            if self._log_transformer is not None:
-                predictions = self._log_transformer.inverse_transform(predictions)
-            
-            return predictions
+        return predictions
     
     # =========================================================================
     # HELPER METHODS
@@ -2277,4 +2651,18 @@ class ParallelARIMAWorkflow:
         summary.append("="*70)
         
         return "\n".join(summary)
+
+
+class SequentialARIMAWorkflow(ParallelARIMAWorkflow):
+    """
+    Same 11-step TSLib ARIMA methodology as ``ParallelARIMAWorkflow``, executed on the driver.
+
+    Use this route to compare wall-clock time against Spark without changing selection logic.
+    Does not require a live Spark session.
+    """
+
+    def __init__(self, **kwargs: Any):
+        kwargs.setdefault("execution_mode", "sequential")
+        kwargs.pop("spark_session", None)
+        super().__init__(spark_session=None, **kwargs)
 

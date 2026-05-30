@@ -8,9 +8,11 @@ Contains general-purpose utilities:
 """
 
 from .checks import check_spark_availability
+from .timing_tracker import TimingTracker
 
 __all__ = [
     "check_spark_availability",
+    "TimingTracker",
 ]
 
 

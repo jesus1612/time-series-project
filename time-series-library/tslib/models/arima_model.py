@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 from typing import Union, Optional, Dict, Any, Tuple, List
 from ..core.base import TimeSeriesModel
 from ..core.arima import ARIMAProcess
+from ..core.optimization import DEFAULT_MLE_RANDOM_SEED
 from ..core.acf_pacf import ACFPACFAnalyzer
 from ..core.stationarity import StationarityAnalyzer
 from ..preprocessing.transformations import DifferencingTransformer, LogTransformer
@@ -37,7 +38,8 @@ class ARIMAModel(TimeSeriesModel):
                  seasonal: bool = False,
                  seasonal_periods: Optional[int] = None,
                  validation: bool = True,
-                 n_jobs: int = -1):
+                 n_jobs: int = -1,
+                 random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize ARIMA model
         
@@ -75,6 +77,7 @@ class ARIMAModel(TimeSeriesModel):
         self.seasonal = seasonal
         self.seasonal_periods = seasonal_periods
         self.validation = validation
+        self.random_seed = random_seed
         
         self._arima_process = None
         self._data_validator = DataValidator() if validation else None
@@ -146,7 +149,8 @@ class ARIMAModel(TimeSeriesModel):
             diff_order=self.order[1],
             ma_order=self.order[2],
             trend=self.trend,
-            n_jobs=self.n_jobs
+            n_jobs=self.n_jobs,
+            random_seed=self.random_seed,
         )
         
         self._arima_process.fit(data, **kwargs)
@@ -386,7 +390,14 @@ class ARIMAModel(TimeSeriesModel):
                     
                     try:
                         # Fit model
-                        model = ARIMAProcess(p, d, q, self.trend, n_jobs=self.n_jobs)
+                        model = ARIMAProcess(
+                            p,
+                            d,
+                            q,
+                            self.trend,
+                            n_jobs=self.n_jobs,
+                            random_seed=self.random_seed,
+                        )
                         model.fit(data)
                         
                         # Get AIC

@@ -8,6 +8,7 @@ The source file is long-format: one row per (fecha, station, elemento). Picking 
 Usage:
   python3 sampler/build_zagal_subseccion.py
   python3 sampler/build_zagal_subseccion.py --station MER --elemento O3
+  python3 sampler/build_zagal_subseccion.py --last-n 300 --out datasets/zagal_n300.csv
 """
 
 from __future__ import annotations
@@ -26,6 +27,12 @@ def main() -> None:
     ap.add_argument("--station", default="CES", help="Station code (e.g. CES, MER, PED)")
     ap.add_argument("--elemento", default="O3", help="Pollutant code (e.g. O3, PM25, NO2)")
     ap.add_argument("--out", type=Path, default=dst, help="Output CSV path")
+    ap.add_argument(
+        "--last-n",
+        type=int,
+        default=None,
+        help="Keep only the last N daily rows after sort/dedupe (chronological tail)",
+    )
     args = ap.parse_args()
 
     station_want = args.station.strip().upper()
@@ -64,6 +71,18 @@ def main() -> None:
     for r in rows_out:
         by_date[r["fecha"]] = r
     rows_final = [by_date[k] for k in sorted(by_date.keys())]
+
+    if args.last_n is not None:
+        n = int(args.last_n)
+        if n <= 0:
+            raise SystemExit("--last-n must be positive")
+        if len(rows_final) < n:
+            print(
+                f"  ⚠ only {len(rows_final)} unique days available; "
+                f"requested last-n={n}"
+            )
+        else:
+            rows_final = rows_final[-n:]
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", newline="", encoding="utf-8") as f:

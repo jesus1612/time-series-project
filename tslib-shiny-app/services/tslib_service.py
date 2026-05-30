@@ -9,7 +9,7 @@ import io
 import base64
 import logging
 
-# Import TSLib components (ARIMA lineal en la app usa statsmodels, no ARIMAModel)
+# Import TSLib components (ARIMA lineal en la app usa pmdarima auto_arima; AR/MA/ARMA usan statsmodels)
 from tslib import ARModel, MAModel, ARMAModel, SARIMAModel
 from tslib.preprocessing.validation import DataValidator
 from tslib.preprocessing import suggest_datetime_column, suggest_numeric_columns
@@ -171,6 +171,113 @@ class StatsmodelsFittedARIMA:
         return np.asarray(self._result.resid, dtype=float).ravel()
 
 
+class PmdarimaFittedARIMA:
+    """
+    Wrapper around pmdarima ``auto_arima`` result (linear ARIMA reference vs Spark workflow).
+
+    Compares methodology (Hyndman stepwise + AICc) with TSLib parallel selection, using the
+    same max_p / max_q caps as ``ParallelARIMAWorkflow`` when a workflow is provided.
+    """
+
+    def __init__(
+        self,
+        order: Tuple[int, int, int],
+        data: np.ndarray,
+        model: Any,
+        search_bounds: Dict[str, Any],
+        inverse_forecast_fn: Optional[
+            Callable[[Union[np.ndarray, List[float]]], np.ndarray]
+        ] = None,
+    ):
+        self.order = (int(order[0]), int(order[1]), int(order[2]))
+        self._data = np.asarray(data, dtype=float).ravel()
+        self._model = model
+        self.search_bounds = dict(search_bounds)
+        self.linear_timing_: Dict[str, float] = {}
+        self._inverse_forecast_fn = inverse_forecast_fn
+        self.backend_ = "pmdarima"
+        from tslib.benchmarks.arima_evaluation import _pmdarima_metric
+
+        self._fitted_params = {
+            "aic": _pmdarima_metric(model, "aic"),
+            "bic": _pmdarima_metric(model, "bic"),
+        }
+
+    def predict(
+        self,
+        steps: int = 10,
+        return_conf_int: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if return_conf_int:
+                fc, conf = self._model.predict(
+                    n_periods=int(steps), return_conf_int=True
+                )
+                mean = np.asarray(fc, dtype=float).ravel()
+                conf_arr = np.asarray(conf, dtype=float)
+                lower = conf_arr[:, 0].ravel()
+                upper = conf_arr[:, 1].ravel()
+            else:
+                mean = np.asarray(
+                    self._model.predict(n_periods=int(steps)), dtype=float
+                ).ravel()
+                lower = upper = None
+        if self._inverse_forecast_fn is not None:
+            mean = np.asarray(self._inverse_forecast_fn(mean), dtype=float).ravel()
+            if lower is not None and upper is not None:
+                lower = np.asarray(self._inverse_forecast_fn(lower), dtype=float).ravel()
+                upper = np.asarray(self._inverse_forecast_fn(upper), dtype=float).ravel()
+        if not return_conf_int:
+            return mean
+        return mean, (lower, upper)
+
+    def get_residuals(self) -> np.ndarray:
+        from tslib.benchmarks.arima_evaluation import _pmdarima_residuals
+
+        return _pmdarima_residuals(self._model)
+
+
+class TSLibSequentialARIMAFitted:
+    """
+    Thin wrapper around ``SequentialARIMAWorkflow`` for the Shiny app (same API as pmdarima wrapper).
+    """
+
+    def __init__(self, workflow: Any):
+        self._workflow = workflow
+        self.order = tuple(int(x) for x in workflow.order_)
+        self.backend_ = "tslib_sequential"
+        self.linear_timing_: Dict[str, float] = {}
+        self.search_bounds: Dict[str, Any] = dict(
+            (workflow.results_ or {}).get("config")
+            or getattr(workflow, "_config", {})
+            or {}
+        )
+        pp = getattr(workflow, "parameters_", None) or {}
+        self._fitted_params = {
+            "aic": pp.get("aic"),
+            "bic": pp.get("bic"),
+        }
+
+    def predict(
+        self,
+        steps: int = 10,
+        return_conf_int: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        return self._workflow.predict(
+            steps=int(steps),
+            return_conf_int=return_conf_int,
+        )
+
+    def get_residuals(self) -> np.ndarray:
+        fm = getattr(self._workflow, "_final_model", None)
+        if fm is None or not hasattr(fm, "get_residuals"):
+            raise RuntimeError("Sequential workflow has no fitted final model residuals.")
+        return np.asarray(fm.get_residuals(), dtype=float).ravel()
+
+
 def _require_complete_numeric_series(data: np.ndarray) -> np.ndarray:
     """
     Require a finite numeric series with no NaN (no imputation in this app).
@@ -194,11 +301,21 @@ SPARK_GENERIC_AVAILABLE = False
 SPARK_CHECKED = False
 SPARK_AVAILABLE = False
 ParallelARIMAWorkflow = None
+SequentialARIMAWorkflow = None
+SEQUENTIAL_ARIMA_AVAILABLE = False
 ParallelSARIMAWorkflow = None
 ParallelARWorkflow = None
 ParallelMAWorkflow = None
 ParallelARMAWorkflow = None
 GenericParallelProcessor = None
+
+try:
+    from tslib.spark.parallel_arima_workflow import SequentialARIMAWorkflow
+
+    SEQUENTIAL_ARIMA_AVAILABLE = SequentialARIMAWorkflow is not None
+except ImportError:
+    SequentialARIMAWorkflow = None
+    SEQUENTIAL_ARIMA_AVAILABLE = False
 
 try:
     from tslib.spark import (
@@ -324,6 +441,86 @@ class TSLibService:
                 ex,
             )
             return self.fit_statsmodels_arima(y, (p, d, q), inverse_forecast_fn=inv)
+
+    def fit_pmdarima_auto_arima_linear(
+        self,
+        data: np.ndarray,
+        parallel_workflow: Optional[Any] = None,
+    ) -> PmdarimaFittedARIMA:
+        """
+        Linear ARIMA via ``pmdarima.auto_arima`` (equivalent to R ``forecast::auto.arima``).
+
+        Uses the same max_p / max_q search caps as the parallel workflow when
+        ``parallel_workflow`` is fitted (``_config`` after grid_mode). Fits on
+        ``working_data_`` when the workflow applied log transform; forecasts are
+        mapped back to the original scale.
+        """
+        try:
+            from pmdarima import auto_arima
+        except ImportError as exc:
+            raise ImportError(
+                "Falta el paquete 'pmdarima' (ARIMA lineal = auto.arima). "
+                "En tslib-shiny-app: source venv/bin/activate && pip install -r requirements.txt "
+                "o ejecuta 'make install'."
+            ) from exc
+        from tslib.models.arima_grid_bounds import resolve_arima_search_bounds
+        from tslib.utils.timing_tracker import TimingTracker
+
+        tracker = TimingTracker("lineal_auto_arima")
+        tracker.start()
+
+        n_obs = len(np.asarray(data, dtype=float).ravel())
+        y = np.asarray(data, dtype=float).ravel()
+        y = _require_complete_numeric_series(y)
+        inv: Optional[Callable[[Union[np.ndarray, List[float]]], np.ndarray]] = None
+
+        with tracker.step("lineal_prepare_working_data"):
+            if parallel_workflow is not None:
+                raw = getattr(parallel_workflow, "data_", None)
+                if raw is not None:
+                    n_obs = len(np.asarray(raw, dtype=float).ravel())
+                wd = getattr(parallel_workflow, "working_data_", None)
+                if wd is not None:
+                    y = _require_complete_numeric_series(
+                        np.asarray(wd, dtype=float).ravel()
+                    )
+                lt = getattr(parallel_workflow, "_log_transformer", None)
+                if lt is not None and hasattr(lt, "inverse_transform"):
+                    inv = lt.inverse_transform
+
+        with tracker.step("lineal_resolve_bounds"):
+            bounds = resolve_arima_search_bounds(n_obs, workflow=parallel_workflow)
+
+        with tracker.step(
+            "lineal_pmdarima_auto_arima_fit",
+            detail=f"max_p={bounds['max_p']} max_q={bounds['max_q']} max_d={bounds['max_d']}",
+        ):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                model = auto_arima(
+                    y,
+                    start_p=0,
+                    start_q=0,
+                    max_p=int(bounds["max_p"]),
+                    max_q=int(bounds["max_q"]),
+                    max_d=int(bounds["max_d"]),
+                    seasonal=False,
+                    stepwise=True,
+                    information_criterion="aicc",
+                    suppress_warnings=True,
+                    error_action="ignore",
+                    trace=False,
+                )
+        from tslib.benchmarks.arima_evaluation import _pmdarima_order_tuple
+
+        order = _pmdarima_order_tuple(model)
+        linear_timing = tracker.finish()
+        tracker.log_summary_block("resumen lineal (fit auto_arima)", linear_timing)
+        out = PmdarimaFittedARIMA(
+            order, y, model, bounds, inverse_forecast_fn=inv
+        )
+        out.linear_timing_ = linear_timing
+        return out
 
     def fit_statsmodels_ar_aligned_to_parallel_ar_workflow(
         self, workflow: Any
@@ -458,18 +655,118 @@ class TSLibService:
 
     def get_workflow_spark_timing(self, workflow: Any) -> Dict[str, float]:
         """Return Spark timing dict from a fitted parallel workflow (warmup, distribute, ...)."""
-        st = (getattr(workflow, "results_", None) or {}).get("spark_timing")
-        if st is None:
-            st = getattr(workflow, "spark_timing_", None)
-        if not isinstance(st, dict):
-            return {}
         out: Dict[str, float] = {}
-        for k, v in st.items():
-            try:
-                out[str(k)] = float(v)
-            except (TypeError, ValueError):
-                pass
+        for src in (
+            getattr(workflow, "pipeline_timing_", None),
+            (getattr(workflow, "results_", None) or {}).get("spark_timing"),
+            getattr(workflow, "spark_timing_", None),
+        ):
+            if not isinstance(src, dict):
+                continue
+            for k, v in src.items():
+                if k == "workflow_detail" or not isinstance(v, (int, float)):
+                    continue
+                try:
+                    out[str(k)] = float(v)
+                except (TypeError, ValueError):
+                    pass
         return out
+
+    def fit_parallel_arima_pipeline(
+        self,
+        data: np.ndarray,
+        steps: int = 10,
+        validation_report: Optional[Dict[str, Any]] = None,
+        grid_mode: str = "acf_pacf",
+    ) -> Tuple[Any, Dict[str, Any], Dict[str, float]]:
+        """
+        Parallel ARIMA fit + forecast with wall-clock breakdown (terminal logs).
+
+        Returns (workflow, forecast_dict, pipeline_timing).
+        """
+        from tslib.utils.timing_tracker import TimingTracker
+
+        pipeline = TimingTracker("paralelo_pipeline")
+        pipeline.start()
+        with pipeline.step("paralelo_workflow_fit"):
+            workflow = self.fit_parallel_arima(
+                data=data,
+                verbose=False,
+                validation_report=validation_report,
+                grid_mode=grid_mode,
+            )
+        with pipeline.step("paralelo_workflow_forecast"):
+            forecast = self.get_parallel_arima_forecast(
+                workflow, steps=steps, return_conf_int=True
+            )
+        timing = pipeline.finish()
+        setattr(workflow, "pipeline_timing_", timing)
+        setattr(workflow, "workflow_step_timing_", self.get_workflow_spark_timing(workflow))
+        pipeline.log_summary_block("resumen paralelo (fit + forecast)", timing)
+        tracker = TimingTracker("paralelo_workflow_detalle")
+        tracker.log_summary_block(
+            "detalle pasos dentro del workflow",
+            getattr(workflow, "workflow_step_timing_", {}) or {},
+        )
+        return workflow, forecast, timing
+
+    def fit_sequential_arima(
+        self,
+        data: np.ndarray,
+        verbose: bool = False,
+        grid_mode: str = "acf_pacf",
+        manual_max_p: Optional[int] = None,
+        manual_max_q: Optional[int] = None,
+    ) -> TSLibSequentialARIMAFitted:
+        """
+        Fit ARIMA via ``SequentialARIMAWorkflow`` (same 11-step TSLib methodology, no Spark).
+        """
+        if not SEQUENTIAL_ARIMA_AVAILABLE or SequentialARIMAWorkflow is None:
+            raise RuntimeError(
+                "Ruta lineal secuencial no disponible: no se pudo importar SequentialARIMAWorkflow."
+            )
+        data_clean = _require_complete_numeric_series(data)
+        wf_kw: Dict[str, Any] = {"verbose": verbose, "grid_mode": grid_mode}
+        if grid_mode == "manual":
+            wf_kw["manual_max_p"] = manual_max_p
+            wf_kw["manual_max_q"] = manual_max_q
+        workflow = SequentialARIMAWorkflow(**wf_kw)
+        workflow.fit(data_clean)
+        wrapped = TSLibSequentialARIMAFitted(workflow)
+        wrapped.linear_timing_ = dict(getattr(workflow, "spark_timing_", None) or {})
+        return wrapped
+
+    def fit_sequential_arima_pipeline(
+        self,
+        data: np.ndarray,
+        steps: int = 10,
+        grid_mode: str = "acf_pacf",
+    ) -> Tuple[TSLibSequentialARIMAFitted, Dict[str, Any], Dict[str, float]]:
+        """Sequential TSLib fit + forecast with wall-clock breakdown (terminal logs)."""
+        from tslib.utils.timing_tracker import TimingTracker
+
+        pipeline = TimingTracker("secuencial_pipeline")
+        pipeline.start()
+        with pipeline.step("secuencial_workflow_fit"):
+            fitted = self.fit_sequential_arima(data=data, verbose=False, grid_mode=grid_mode)
+        with pipeline.step("secuencial_workflow_forecast"):
+            forecast = self.get_forecast(
+                model=fitted,
+                steps=steps,
+                return_conf_int=True,
+            )
+        timing = pipeline.finish()
+        wf = fitted._workflow
+        setattr(wf, "pipeline_timing_", timing)
+        step_timing = dict(getattr(wf, "spark_timing_", None) or {})
+        setattr(wf, "workflow_step_timing_", step_timing)
+        fitted.linear_timing_ = step_timing
+        pipeline.log_summary_block("resumen secuencial (fit + forecast)", timing)
+        TimingTracker("secuencial_workflow_detalle").log_summary_block(
+            "detalle pasos dentro del workflow",
+            step_timing,
+        )
+        return fitted, forecast, timing
 
     def get_spark_parallel_status(self, model_type: Optional[str] = None) -> Dict[str, Any]:
         """Return Spark availability status for parallel execution in UI."""
@@ -635,13 +932,9 @@ class TSLibService:
                 )
             elif model_type == 'ARIMA':
                 if auto_select:
-                    raise ValueError(
-                        "ARIMA lineal usa statsmodels con orden (p,d,q) fijo. "
-                        "Ejecuta el análisis desde la app (workflow Spark primero, luego statsmodels) "
-                        "o llama a fit_statsmodels_arima(data, (p,d,q))."
-                    )
+                    return self.fit_pmdarima_auto_arima_linear(data_clean)
                 if order is None or len(order) != 3:
-                    raise ValueError("ARIMA requiere order=(p, d, q).")
+                    raise ValueError("ARIMA requiere order=(p, d, q) o auto_select=True.")
                 return self.fit_statsmodels_arima(
                     data_clean,
                     (int(order[0]), int(order[1]), int(order[2])),
@@ -955,12 +1248,15 @@ class TSLibService:
         data: np.ndarray,
         verbose: bool = True,
         validation_report: Optional[Dict[str, Any]] = None,
-        grid_mode: str = "auto_n",
+        grid_mode: str = "acf_pacf",
         manual_max_p: Optional[int] = None,
         manual_max_q: Optional[int] = None,
     ) -> Any:
         """
         Fit ARIMA via Spark ``ParallelARIMAWorkflow`` (11-step methodology).
+
+        Default ``grid_mode='acf_pacf'``: caps max_p/max_q via ACF/PACF (diagram steps 5–7)
+        after ADF/KPSS; ``auto_n`` only sets size buckets without ACF/PACF.
 
         This is the only ARIMA parallel path in the app (not ``parallel_arima.py`` UDFs).
         Series must be complete (no NaN).
@@ -1129,12 +1425,11 @@ class TSLibService:
 
         model_type = model_type.upper()
         if model_type == "ARIMA":
-            workflow = self.fit_parallel_arima(
+            workflow, forecast, _timing = self.fit_parallel_arima_pipeline(
                 data=data_clean,
-                verbose=False,
+                steps=steps,
                 validation_report=validation_report,
             )
-            forecast = self.get_parallel_arima_forecast(workflow, steps=steps, return_conf_int=True)
             return workflow, forecast
 
         if model_type == "SARIMA":

@@ -7,7 +7,11 @@ This folder lives in the unified repository [time-series-project](https://github
 ## Layout
 
 - `datasets/` — generated CSV files (run `generate_datasets.py`).
+- `datasets/zagal_validation/` — 10 single-series slices from `zagal_csv.csv` (run `generate_zagal_validation_sets.py`).
 - `generate_datasets.py` — builds or exports all series.
+- `generate_zagal_validation_sets.py` — curated panel (lengths, pollutants, lat/lon) for ARIMA validation.
+- `build_zagal_subseccion.py` — one-off slice (default CES + O3 → `zagal_subseccion.csv`; `--last-n` para recortes).
+- `datasets/zagal_n300.csv`, `datasets/zagal_n400.csv` — CES O3, últimos 300 / 400 días.
 - `ANALISIS_CRUCE.md` — template / notes for speedup vs *N* experiments (fill after runs).
 
 ## Files
@@ -30,6 +34,14 @@ From the repository root:
 
 ```bash
 python sampler/generate_datasets.py
+```
+
+Zagal validation panel (10 tests, no extra deps):
+
+```bash
+python3 sampler/generate_zagal_validation_sets.py
+python3 sampler/generate_zagal_validation_sets.py --dry-run   # preview only
+python3 sampler/generate_zagal_validation_sets.py --list-series
 ```
 
 Requires: `numpy`, `pandas`; optional `statsmodels` for classic datasets.

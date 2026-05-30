@@ -8,7 +8,7 @@ Each process is implemented as a separate class following object-oriented princi
 import numpy as np
 from typing import Dict, Any, Optional, Tuple, Union
 from .base import TimeSeriesModel, SparkEnabled
-from .optimization import MLEOptimizer
+from .optimization import MLEOptimizer, DEFAULT_MLE_RANDOM_SEED
 from .acf_pacf import ACFCalculator, PACFCalculator
 
 
@@ -21,7 +21,8 @@ class ARProcess(TimeSeriesModel):
     where ε_t ~ N(0, σ²) and φ₁, φ₂, ..., φₚ are AR parameters.
     """
     
-    def __init__(self, order: int, trend: str = 'c', n_jobs: int = -1):
+    def __init__(self, order: int, trend: str = 'c', n_jobs: int = -1,
+                 random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize AR process
         
@@ -38,10 +39,11 @@ class ARProcess(TimeSeriesModel):
         self.order = order
         self.trend = trend
         self.n_jobs = n_jobs
+        self.random_seed = random_seed
         self.ar_params = None
         self.constant = None
         self.variance = None
-        self.optimizer = MLEOptimizer(n_jobs=n_jobs)
+        self.optimizer = MLEOptimizer(n_jobs=n_jobs, random_seed=random_seed)
         self.acf_calculator = ACFCalculator(n_jobs=n_jobs)
         self.pacf_calculator = PACFCalculator(n_jobs=n_jobs)
     
@@ -244,7 +246,8 @@ class MAProcess(TimeSeriesModel):
     where ε_t ~ N(0, σ²) and θ₁, θ₂, ..., θ_q are MA parameters.
     """
     
-    def __init__(self, order: int, n_jobs: int = -1):
+    def __init__(self, order: int, n_jobs: int = -1,
+                 random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize MA process
         
@@ -258,10 +261,11 @@ class MAProcess(TimeSeriesModel):
         super().__init__()
         self.order = order
         self.n_jobs = n_jobs
+        self.random_seed = random_seed
         self.ma_params = None
         self.mean = None
         self.variance = None
-        self.optimizer = MLEOptimizer(n_jobs=n_jobs)
+        self.optimizer = MLEOptimizer(n_jobs=n_jobs, random_seed=random_seed)
         self.acf_calculator = ACFCalculator(n_jobs=n_jobs)
         self.pacf_calculator = PACFCalculator(n_jobs=n_jobs)
     
@@ -427,7 +431,8 @@ class ARMAProcess(TimeSeriesModel):
     Combines AR and MA components.
     """
     
-    def __init__(self, ar_order: int, ma_order: int, trend: str = 'c', n_jobs: int = -1):
+    def __init__(self, ar_order: int, ma_order: int, trend: str = 'c', n_jobs: int = -1,
+                 random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize ARMA process
         
@@ -447,11 +452,12 @@ class ARMAProcess(TimeSeriesModel):
         self.ma_order = ma_order
         self.trend = trend
         self.n_jobs = n_jobs
+        self.random_seed = random_seed
         self.ar_params = None
         self.ma_params = None
         self.constant = None
         self.variance = None
-        self.optimizer = MLEOptimizer(n_jobs=n_jobs)
+        self.optimizer = MLEOptimizer(n_jobs=n_jobs, random_seed=random_seed)
         self.acf_calculator = ACFCalculator(n_jobs=n_jobs)
         self.pacf_calculator = PACFCalculator(n_jobs=n_jobs)
     
@@ -693,7 +699,8 @@ class ARIMAProcess(ARMAProcess):
     where B is the backshift operator and d is the order of differencing.
     """
     
-    def __init__(self, ar_order: int, diff_order: int, ma_order: int, trend: str = 'c', n_jobs: int = -1):
+    def __init__(self, ar_order: int, diff_order: int, ma_order: int, trend: str = 'c',
+                 n_jobs: int = -1, random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize ARIMA process
         
@@ -710,7 +717,7 @@ class ARIMAProcess(ARMAProcess):
         n_jobs : int
             Number of parallel jobs (-1 = all cores, 1 = no parallelization)
         """
-        super().__init__(ar_order, ma_order, trend, n_jobs=n_jobs)
+        super().__init__(ar_order, ma_order, trend, n_jobs=n_jobs, random_seed=random_seed)
         self.diff_order = diff_order
         self.original_data = None
         self.differenced_data = None

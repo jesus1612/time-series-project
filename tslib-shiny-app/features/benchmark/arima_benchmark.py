@@ -1,5 +1,5 @@
 """
-ARIMA benchmark: compare **ARIMA paralelo** (Spark workflow) vs **ARIMA lineal** (statsmodels).
+ARIMA benchmark: compare **ARIMA paralelo** (Spark workflow) vs **ARIMA lineal** (pmdarima auto_arima).
 """
 from __future__ import annotations
 
@@ -13,14 +13,14 @@ import numpy as np
 import pandas as pd
 
 from tslib.benchmarks.arima_evaluation import (
-    statsmodels_arima_fit_only,
-    statsmodels_arima_forecast,
+    pmdarima_auto_arima_fit_and_forecast,
+    pmdarima_auto_arima_fit_only,
 )
 from tslib.metrics.evaluation import ForecastMetrics
 
 DEFAULT_N_GRID = [100, 500, 1000, 2000, 5000, 10000]
 
-# Two-route palette: paralelo = green, lineal (statsmodels) = pink
+# Two-route palette: paralelo = green, lineal (auto_arima) = pink
 COLOR_ARIMA_PARALELO = "#2A9D8F"
 COLOR_ARIMA_LINEAL = "#e879a8"
 COLOR_NEUTRAL = "#94A3B8"
@@ -75,9 +75,17 @@ def _time_call(fn: Callable[[], Any], repeats: int = 2) -> float:
     return float(min(times))
 
 
-def _linear_fit_predict(train: np.ndarray, order: Tuple[int, int, int], horizon: int) -> np.ndarray:
-    """Local linear ARIMA via statsmodels (same role as the main app lineal route)."""
-    return statsmodels_arima_forecast(train, order, horizon)
+def _linear_fit_predict(
+    train: np.ndarray,
+    horizon: int,
+    *,
+    workflow: Optional[Any] = None,
+) -> np.ndarray:
+    """Local linear ARIMA via pmdarima auto_arima (same role as the main app lineal route)."""
+    fc, _, _ = pmdarima_auto_arima_fit_and_forecast(
+        train, horizon, n_obs=len(train), workflow=workflow
+    )
+    return fc
 
 
 def _workflow_fit_predict(
@@ -144,7 +152,7 @@ def _spark_statsmodels_forecast(
 
 
 class ARIMABenchmarkSuite:
-    """Performance and accuracy: Spark workflow (11-step) vs statsmodels lineal (+ optional routes)."""
+    """Performance and accuracy: Spark workflow (11-step) vs pmdarima auto_arima lineal."""
 
     def __init__(self, sampler_dir: Optional[Path] = None):
         self.sampler_dir = Path(sampler_dir) if sampler_dir else default_sampler_datasets_dir()
@@ -191,10 +199,10 @@ class ARIMABenchmarkSuite:
 
             try:
 
-                def _sm_loc():
-                    statsmodels_arima_fit_only(data, order)
+                def _auto_loc():
+                    pmdarima_auto_arima_fit_only(data, n_obs=n)
 
-                sm_local_times[n] = _time_call(_sm_loc, repeats=repeats)
+                sm_local_times[n] = _time_call(_auto_loc, repeats=repeats)
                 sm_local_ok[n] = True
             except Exception:
                 sm_local_times[n] = float("nan")
@@ -285,16 +293,7 @@ class ARIMABenchmarkSuite:
         horizon = len(actual)
 
         metrics: Dict[str, Dict[str, float]] = {}
-
-        try:
-            pred_sm_loc = statsmodels_arima_forecast(train, order, horizon)
-            m = min(len(np.asarray(actual)), len(np.asarray(pred_sm_loc).ravel()))
-            metrics["statsmodels_local"] = self._error_block(
-                np.asarray(actual)[:m],
-                np.asarray(pred_sm_loc, dtype=float).ravel()[:m],
-            )
-        except Exception as e:
-            metrics["statsmodels_local"] = {"error": str(e)}
+        workflow = None
 
         spark = None
         try:
@@ -308,19 +307,33 @@ class ARIMABenchmarkSuite:
 
         if spark is not None:
             try:
-                pred_w = _workflow_fit_predict(
-                    train,
-                    horizon,
-                    verbose=False,
-                    grid_mode=grid_mode,
-                    manual_max_p=manual_max_p,
-                    manual_max_q=manual_max_q,
-                )
+                from tslib.spark import ParallelARIMAWorkflow
+
+                kw: Dict[str, Any] = {"verbose": False, "grid_mode": grid_mode}
+                if grid_mode == "manual":
+                    kw["manual_max_p"] = manual_max_p
+                    kw["manual_max_q"] = manual_max_q
+                workflow = ParallelARIMAWorkflow(**kw)
+                workflow.fit(train)
+                pred_w = workflow.predict(steps=horizon, return_conf_int=False)
                 metrics["parallel_workflow"] = self._error_block(actual, pred_w)
             except Exception as e:
                 metrics["parallel_workflow"] = {"error": str(e)}
         else:
             metrics["parallel_workflow"] = {"error": "Spark not available"}
+
+        try:
+            pred_lin, lin_order, _bounds = pmdarima_auto_arima_fit_and_forecast(
+                train, horizon, n_obs=n_train, workflow=workflow
+            )
+            m = min(len(np.asarray(actual)), len(np.asarray(pred_lin).ravel()))
+            metrics["statsmodels_local"] = self._error_block(
+                np.asarray(actual)[:m],
+                np.asarray(pred_lin, dtype=float).ravel()[:m],
+            )
+            metrics["statsmodels_local"]["selected_order"] = lin_order
+        except Exception as e:
+            metrics["statsmodels_local"] = {"error": str(e)}
 
         return {
             "csv": csv_name,
@@ -496,10 +509,11 @@ class ARIMABenchmarkSuite:
         order: Tuple[int, int, int] = (1, 1, 1),
     ) -> plt.Figure:
         """
-        ACF/PACF of training series + residuals and Q-Q after statsmodels linear fit (same order as benchmark).
+        ACF/PACF of training series + residuals and Q-Q after pmdarima auto_arima (auto_n bounds).
         """
         from scipy import stats as scipy_stats
         from tslib.core.acf_pacf import ACFCalculator, PACFCalculator
+        from tslib.models.arima_grid_bounds import resolve_arima_search_bounds
 
         train = np.asarray(train, dtype=float).ravel()
         max_lag = max(5, min(40, len(train) // 4))
@@ -519,15 +533,29 @@ class ARIMABenchmarkSuite:
         axes[0, 1].set_title("PACF (serie de entrenamiento)")
         axes[0, 1].set_xlabel("Retardo")
 
-        from statsmodels.tsa.arima.model import ARIMA
+        from pmdarima import auto_arima
 
+        bounds = resolve_arima_search_bounds(len(train))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            sm_res = ARIMA(train, order=order).fit()
-        res = np.asarray(sm_res.resid, dtype=float)
+            pm_model = auto_arima(
+                train,
+                max_p=int(bounds["max_p"]),
+                max_q=int(bounds["max_q"]),
+                max_d=int(bounds["max_d"]),
+                seasonal=False,
+                stepwise=True,
+                information_criterion="aicc",
+                suppress_warnings=True,
+                error_action="ignore",
+            )
+        from tslib.benchmarks.arima_evaluation import _pmdarima_order_tuple
+
+        sel_order = _pmdarima_order_tuple(pm_model)
+        res = np.asarray(pm_model.resid(), dtype=float)
         axes[1, 0].plot(res, color=COLOR_SM_REF, lw=0.9)
         axes[1, 0].axhline(0, color=COLOR_TSLIB, ls="--", lw=0.8)
-        axes[1, 0].set_title(f"Residuos statsmodels lineal ARIMA{order}")
+        axes[1, 0].set_title(f"Residuos auto_arima lineal ARIMA{sel_order}")
         axes[1, 0].set_xlabel("t")
 
         if len(res) > 8 and np.std(res) > 1e-12:
@@ -548,7 +576,7 @@ class ARIMABenchmarkSuite:
             )
 
         fig.suptitle(
-            f"Diagnóstico exploratorio (train, orden fijo {order})",
+            f"Diagnóstico exploratorio (train, auto_arima → ARIMA{sel_order})",
             fontsize=11,
             color="white",
         )
@@ -595,18 +623,7 @@ class ARIMABenchmarkSuite:
         actual = np.asarray(actual, dtype=float)
 
         series: List[Tuple[str, np.ndarray, str, float]] = []
-        try:
-            pred_sm = statsmodels_arima_forecast(train, order, horizon)
-            series.append(
-                (
-                    LABEL_ARIMA_LINEAL,
-                    np.asarray(pred_sm, dtype=float).ravel(),
-                    COLOR_ARIMA_LINEAL,
-                    1.8,
-                )
-            )
-        except Exception:
-            pass
+        workflow = None
 
         spark = None
         try:
@@ -620,14 +637,15 @@ class ARIMABenchmarkSuite:
 
         if spark is not None:
             try:
-                pred_w = _workflow_fit_predict(
-                    train,
-                    horizon,
-                    verbose=False,
-                    grid_mode=grid_mode,
-                    manual_max_p=manual_max_p,
-                    manual_max_q=manual_max_q,
-                )
+                from tslib.spark import ParallelARIMAWorkflow
+
+                kw: Dict[str, Any] = {"verbose": False, "grid_mode": grid_mode}
+                if grid_mode == "manual":
+                    kw["manual_max_p"] = manual_max_p
+                    kw["manual_max_q"] = manual_max_q
+                workflow = ParallelARIMAWorkflow(**kw)
+                workflow.fit(train)
+                pred_w = workflow.predict(steps=horizon, return_conf_int=False)
                 series.append(
                     (
                         LABEL_ARIMA_PARALELO,
@@ -638,6 +656,21 @@ class ARIMABenchmarkSuite:
                 )
             except Exception:
                 pass
+
+        try:
+            pred_lin, _, _ = pmdarima_auto_arima_fit_and_forecast(
+                train, horizon, n_obs=n_train, workflow=workflow
+            )
+            series.append(
+                (
+                    LABEL_ARIMA_LINEAL,
+                    np.asarray(pred_lin, dtype=float).ravel(),
+                    COLOR_ARIMA_LINEAL,
+                    1.8,
+                )
+            )
+        except Exception:
+            pass
 
         if not series:
             return None

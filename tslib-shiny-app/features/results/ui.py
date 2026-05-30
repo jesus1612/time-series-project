@@ -16,11 +16,6 @@ def render_results_ui() -> ui.Tag:
                 ui.output_ui("model_info_ui"),
                 class_="mb-4"
             ),
-            ui.div(
-                ui.tags.h5("Avisos del motor (última ejecución):"),
-                ui.output_ui("runtime_warnings_ui"),
-                class_="mb-4"
-            ),
             # Metrics
             ui.div(
                 ui.tags.h5("Métricas de evaluación:"),

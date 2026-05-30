@@ -1562,7 +1562,53 @@ def server(input, output, session):
         values: List[float] = []
         colors: List[str] = []
 
-        if mt in ("ARIMA", "SARIMA", "AR", "MA", "ARMA"):
+        if mt == "ARIMA":
+            t_lin_fc = em.get("time_linear_forecast_s")
+            t_par_fc = em.get("time_parallel_forecast_s")
+            t_lin_tot = em.get("time_linear_total_s")
+            t_par_tot = em.get("time_parallel_total_s")
+            if t_lin is not None:
+                labels.append("Lineal: fit (auto_arima)")
+                values.append(float(t_lin))
+                colors.append("#e879a8")
+            if t_lin_fc is not None:
+                labels.append("Lineal: forecast")
+                values.append(float(t_lin_fc))
+                colors.append("#f0a8c8")
+            if t_lin_tot is not None:
+                labels.append("Lineal: total")
+                values.append(float(t_lin_tot))
+                colors.append("#c2185b")
+            if t_par is not None:
+                labels.append("Paralelo: fit (workflow)")
+                values.append(float(t_par))
+                colors.append("#2A9D8F")
+            if t_par_fc is not None:
+                labels.append("Paralelo: forecast")
+                values.append(float(t_par_fc))
+                colors.append("#52b788")
+            if t_par_tot is not None:
+                labels.append("Paralelo: total (pipeline)")
+                values.append(float(t_par_tot))
+                colors.append("#1d3557")
+            wu = st.get("step01_executor_warmup") or st.get("executor_warmup_s")
+            dd = st.get("step06a_spark_task_df_distribute_s") or st.get(
+                "tasks_dataframe_distribute_s"
+            )
+            mp = st.get("step06b_spark_mapInPandas_collect_s")
+            if wu is not None:
+                labels.append("Spark: warm-up")
+                values.append(float(wu))
+                colors.append("#6c757d")
+            if dd is not None:
+                labels.append("Spark: distrib. tareas")
+                values.append(float(dd))
+                colors.append("#adb5bd")
+            if mp is not None:
+                labels.append("Spark: mapInPandas")
+                values.append(float(mp))
+                colors.append("#dee2e6")
+        elif mt in ("SARIMA", "AR", "MA", "ARMA"):
             if t_lin is not None:
                 labels.append("Lineal (statsmodels, alineado)")
                 values.append(float(t_lin))
@@ -1724,7 +1770,12 @@ def server(input, output, session):
                     f"{pct:.4f}",
                 ]
                 table_data.append(row)
-            headers = ["Paso", "Lineal (statsmodels)", "Paralelo (Spark)", "|L−P|", "% |P−L|/|L|"]
+            lin_hdr = (
+                "Lineal (auto_arima)"
+                if state.get("model_type") == "ARIMA"
+                else "Lineal (statsmodels)"
+            )
+            headers = ["Paso", lin_hdr, "Paralelo (Spark)", "|L−P|", "% |P−L|/|L|"]
             return create_data_table(table_data, headers=headers)
 
         table_data = []
@@ -1838,7 +1889,9 @@ def server(input, output, session):
     def linear_model_title():
         """Show linear model title (statsmodels for ARIMA, TSLib for AR/MA/ARMA)."""
         mt = app_state.get().get("model_type")
-        if mt in ("ARIMA", "AR", "MA", "ARMA"):
+        if mt == "ARIMA":
+            label = "Modelo lineal (TSLib secuencial, 11 pasos)"
+        elif mt in ("AR", "MA", "ARMA"):
             label = "Modelo lineal (statsmodels)"
         elif mt == "SARIMA":
             label = "Modelo lineal (TSLib SARIMA)"
@@ -2656,7 +2709,8 @@ def server(input, output, session):
                 )
             if model_type == "ARIMA":
                 exec_log.append(
-                    "Secuencia ARIMA: paralelo Spark (workflow 11 pasos) → lineal statsmodels (mismo orden cuando Spark OK)."
+                    "Secuencia ARIMA: paralelo Spark (ADF/KPSS → ACF/PACF → rejilla → ventanas) → "
+                    "lineal auto_arima (mismos max_p/max_q; órdenes pueden diferir)."
                 )
             elif model_type == "AR":
                 exec_log.append(
@@ -2789,27 +2843,71 @@ def server(input, output, session):
                 runtime_msgs.extend(w_fc)
 
             elif model_type == "ARIMA":
+                from tslib.utils.timing_tracker import TimingTracker
+
                 parallel_workflow = None
                 parallel_forecast_results = None
                 time_parallel_fit_s = None
+                time_parallel_forecast_s = None
+                time_parallel_total_s = None
+                time_linear_forecast_s = None
+                time_linear_total_s = None
+                parallel_pipeline_timing: Dict[str, float] = {}
+                parallel_workflow_step_timing: Dict[str, float] = {}
+                linear_pipeline_timing: Dict[str, float] = {}
+                linear_fit_step_timing: Dict[str, float] = {}
+                arima_run_timing: Dict[str, float] = {}
+                forecast_results = None
+
+                arima_run = TimingTracker("arima_completo_app")
+                arima_run.start()
+
                 new_state = app_state.get().copy()
                 new_state["execution_log"].append(
-                    "Ajustando ARIMA paralelo (Spark, ParallelARIMAWorkflow, 11 pasos)..."
+                    "ARIMA: tiempos detallados en terminal ([ARIMA-TIMING])..."
+                )
+                new_state["execution_log"].append(
+                    "Paralelo: Spark workflow (ADF/KPSS → ACF/PACF → rejilla → ventanas) + pronóstico..."
                 )
                 app_state.set(new_state)
                 try:
-                    t_par0 = time.perf_counter()
-                    parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
-                        data=data,
-                        model_type=model_type,
-                        order=placeholder_order,
-                        steps=forecast_steps,
-                        validation_report=quality_report,
+                    with arima_run.step("paralelo_pipeline"):
+                        parallel_workflow, parallel_forecast_results = (
+                            tslib_service.fit_parallel_model_spark(
+                                data=data,
+                                model_type=model_type,
+                                order=placeholder_order,
+                                steps=forecast_steps,
+                                validation_report=quality_report,
+                            )
+                        )
+                    parallel_pipeline_timing = dict(
+                        getattr(parallel_workflow, "pipeline_timing_", None) or {}
                     )
-                    time_parallel_fit_s = float(time.perf_counter() - t_par0)
+                    parallel_workflow_step_timing = dict(
+                        getattr(parallel_workflow, "workflow_step_timing_", None)
+                        or tslib_service.get_workflow_spark_timing(parallel_workflow)
+                    )
+                    time_parallel_fit_s = parallel_pipeline_timing.get("paralelo_workflow_fit")
+                    time_parallel_forecast_s = parallel_pipeline_timing.get(
+                        "paralelo_workflow_forecast"
+                    )
+                    time_parallel_total_s = parallel_pipeline_timing.get("total_s")
                     new_state = app_state.get().copy()
                     backend = getattr(parallel_workflow, "backend_", "desconocido")
                     new_state["execution_log"].append(f"✓ ARIMA paralelo completado (backend: {backend})")
+                    if time_parallel_fit_s is not None:
+                        new_state["execution_log"].append(
+                            f"  ⏱ paralelo fit: {float(time_parallel_fit_s):.3f}s"
+                        )
+                    if time_parallel_forecast_s is not None:
+                        new_state["execution_log"].append(
+                            f"  ⏱ paralelo forecast: {float(time_parallel_forecast_s):.3f}s"
+                        )
+                    if time_parallel_total_s is not None:
+                        new_state["execution_log"].append(
+                            f"  ⏱ paralelo total (pipeline): {float(time_parallel_total_s):.3f}s"
+                        )
                     app_state.set(new_state)
                 except Exception as e:
                     error_msg = f"Ruta paralela Spark (ARIMA): {type(e).__name__}: {str(e)}"
@@ -2824,60 +2922,76 @@ def server(input, output, session):
                         parallel_forecast_results.get("parallel_runtime_warnings") or []
                     )
 
+                parallel_order_str = None
                 if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
-                    sm_order = tuple(int(x) for x in parallel_workflow.order_)
+                    po = tuple(int(x) for x in parallel_workflow.order_)
+                    parallel_order_str = f"ARIMA{po}"
                     new_state = app_state.get().copy()
                     new_state["execution_log"].append(
-                        f"Orden statsmodels alineado con workflow paralelo: ARIMA{sm_order}"
+                        f"Orden seleccionado por workflow paralelo: {parallel_order_str}"
                     )
                     app_state.set(new_state)
-                elif order is not None and len(order) == 3:
-                    sm_order = tuple(int(x) for x in order)
-                else:
-                    sm_order = (1, 1, 1)
-                    runtime_msgs.append(
-                        "ARIMA lineal: orden (1,1,1) por defecto (sin orden del workflow ni manual completo)."
-                    )
 
                 new_state = app_state.get().copy()
-                new_state["execution_log"].append("Ajustando ARIMA lineal (statsmodels)...")
+                new_state["execution_log"].append(
+                    "Lineal: TSLib secuencial (11 pasos, fit) + pronóstico..."
+                )
                 app_state.set(new_state)
 
-                t_lin0 = time.perf_counter()
-
-                def _fit_linear_statsmodels():
-                    if parallel_workflow is not None and getattr(
-                        parallel_workflow, "working_data_", None
-                    ) is not None:
-                        return tslib_service.fit_statsmodels_arima_aligned_to_workflow(
-                            parallel_workflow
-                        )
-                    return tslib_service.fit_statsmodels_arima(
-                        np.asarray(data, dtype=float), sm_order
+                def _fit_linear_sequential():
+                    return tslib_service.fit_sequential_arima_pipeline(
+                        np.asarray(data, dtype=float),
+                        steps=forecast_steps,
+                        grid_mode="acf_pacf",
                     )
 
-                fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_statsmodels)
-                time_linear_fit_s = float(time.perf_counter() - t_lin0)
-                time_statsmodels_fit_s = time_linear_fit_s
+                with arima_run.step("lineal_fit"):
+                    fit_out, w_fit = run_with_recorded_warnings(_fit_linear_sequential)
+                fitted_model, forecast_results, linear_pipeline_timing = fit_out
+                linear_fit_step_timing = dict(
+                    getattr(fitted_model, "linear_timing_", None) or {}
+                )
+                time_linear_fit_s = linear_pipeline_timing.get("secuencial_workflow_fit")
+                time_statsmodels_fit_s = None
                 runtime_msgs.extend(w_fit)
 
+                bounds = getattr(fitted_model, "search_bounds", {}) or {}
                 effective_order = str(fitted_model.order)
                 new_state = app_state.get().copy()
-                new_state["execution_log"].append(f"Orden efectivo lineal (statsmodels): {effective_order}")
-                app_state.set(new_state)
-
-                new_state = app_state.get().copy()
-                new_state["execution_log"].append("Generando pronóstico (statsmodels)...")
-                app_state.set(new_state)
-
-                forecast_results, w_fc = run_with_recorded_warnings(
-                    lambda: tslib_service.get_forecast(
-                        model=fitted_model,
-                        steps=forecast_steps,
-                        return_conf_int=include_conf,
-                    )
+                new_state["execution_log"].append(
+                    f"Orden lineal TSLib secuencial: ARIMA{effective_order} · "
+                    f"grid_mode=acf_pacf · max_p={bounds.get('max_p')}, max_q={bounds.get('max_q')}"
                 )
-                runtime_msgs.extend(w_fc)
+                if time_linear_fit_s is not None:
+                    new_state["execution_log"].append(
+                        f"  ⏱ lineal fit (workflow secuencial): {float(time_linear_fit_s):.3f}s"
+                    )
+                if parallel_order_str and parallel_order_str != f"ARIMA{effective_order}":
+                    new_state["execution_log"].append(
+                        f"Nota: orden paralelo ({parallel_order_str}) ≠ orden lineal (ARIMA{effective_order})."
+                    )
+                app_state.set(new_state)
+
+                with arima_run.step("lineal_forecast"):
+                    pass
+                time_linear_forecast_s = linear_pipeline_timing.get("secuencial_workflow_forecast")
+                if time_linear_fit_s is not None and time_linear_forecast_s is not None:
+                    time_linear_total_s = float(time_linear_fit_s) + float(time_linear_forecast_s)
+                arima_run_timing = arima_run.finish()
+                new_state = app_state.get().copy()
+                if time_linear_forecast_s is not None:
+                    new_state["execution_log"].append(
+                        f"  ⏱ lineal forecast: {float(time_linear_forecast_s):.3f}s"
+                    )
+                if time_linear_total_s is not None:
+                    new_state["execution_log"].append(
+                        f"  ⏱ lineal total (fit+forecast): {float(time_linear_total_s):.3f}s"
+                    )
+                if arima_run_timing.get("total_s") is not None:
+                    new_state["execution_log"].append(
+                        f"  ⏱ ARIMA completo (app): {float(arima_run_timing['total_s']):.3f}s"
+                    )
+                app_state.set(new_state)
 
             elif model_type == "AR":
                 parallel_workflow = None
@@ -3240,7 +3354,7 @@ def server(input, output, session):
             spark_timing_meta: Dict[str, Any] = {}
             if parallel_workflow is not None:
                 spark_timing_meta = tslib_service.get_workflow_spark_timing(parallel_workflow)
-            new_state["execution_metadata"] = {
+            exec_meta: Dict[str, Any] = {
                 "effective_order": effective_order,
                 "parallel_backend": getattr(parallel_workflow, "backend_", None) if parallel_workflow else None,
                 "forecast_comparison": forecast_comparison,
@@ -3250,6 +3364,25 @@ def server(input, output, session):
                 "time_statsmodels_fit_s": time_statsmodels_fit_s,
                 "spark_timing": spark_timing_meta,
             }
+            if model_type == "ARIMA" and fitted_model is not None:
+                exec_meta["linear_backend"] = getattr(fitted_model, "backend_", "tslib_sequential")
+                sb = getattr(fitted_model, "search_bounds", None)
+                if sb:
+                    exec_meta["linear_search_bounds"] = sb
+                if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
+                    exec_meta["parallel_order"] = tuple(int(x) for x in parallel_workflow.order_)
+                exec_meta["time_parallel_forecast_s"] = time_parallel_forecast_s
+                exec_meta["time_parallel_total_s"] = time_parallel_total_s
+                exec_meta["time_linear_forecast_s"] = time_linear_forecast_s
+                exec_meta["time_linear_total_s"] = time_linear_total_s
+                exec_meta["arima_timing"] = {
+                    "parallel_pipeline": parallel_pipeline_timing,
+                    "parallel_workflow_steps": parallel_workflow_step_timing,
+                    "linear_pipeline": linear_pipeline_timing,
+                    "linear_fit_steps": linear_fit_step_timing,
+                    "arima_run_app": arima_run_timing,
+                }
+            new_state["execution_metadata"] = exec_meta
             new_state["last_modeling_value_vector"] = modeling_vector_for_ui
             new_state["analysis_complete"] = True
             for msg in runtime_msgs:

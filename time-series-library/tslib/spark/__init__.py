@@ -41,6 +41,12 @@ To check whether PySpark is ready:
 from .utils import check_spark_availability
 from .ensure import DISTRIBUTED_REQUIRES_SPARK, ensure_spark_session
 
+# Driver-only 11-step workflow (no Spark session required)
+try:
+    from .parallel_arima_workflow import SequentialARIMAWorkflow
+except ImportError:
+    SequentialARIMAWorkflow = None  # type: ignore[misc, assignment]
+
 # Guard everything behind a runtime availability check so the rest of TSLib
 # remains importable without PySpark installed.
 if check_spark_availability():
@@ -72,6 +78,7 @@ if check_spark_availability():
         "fit_predict_arima_udf",
         "ParallelARIMAProcessor",
         "ParallelARIMAWorkflow",
+        "SequentialARIMAWorkflow",
         "ParallelSARIMAWorkflow",
         "ParallelARWorkflow",
         "ParallelMAWorkflow",
@@ -85,3 +92,5 @@ else:
         "ensure_spark_session",
         "DISTRIBUTED_REQUIRES_SPARK",
     ]
+    if SequentialARIMAWorkflow is not None:
+        __all__.append("SequentialARIMAWorkflow")

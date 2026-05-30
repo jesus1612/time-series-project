@@ -1,4 +1,4 @@
-# Benchmark tab — ARIMA paralelo (Spark) vs ARIMA lineal (statsmodels)
+# Benchmark tab — ARIMA paralelo (Spark) vs ARIMA lineal (pmdarima auto_arima)
 from shiny import ui
 from components.layout import create_card, create_form_group
 
@@ -11,7 +11,7 @@ def render_benchmark_ui() -> ui.Tag:
             ui.tags.h2("Benchmark ARIMA", class_="bench-hero-title"),
             ui.tags.p(
                 "Comparación de tiempos de ajuste, error en holdout y |error| por horizonte: "
-                "ARIMA paralelo (Spark) frente a ARIMA lineal (statsmodels).",
+                "ARIMA paralelo (Spark) frente a ARIMA lineal (pmdarima auto_arima, mismos max_p/max_q).",
                 class_="bench-hero-lead",
             ),
             ui.div(
