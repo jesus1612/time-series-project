@@ -107,8 +107,13 @@ def create_progress_bar(value: int, max_value: int = 100, label: str = None) -> 
         class_="progress-wrapper"
     )
 
-def create_data_table(data: list, headers: list = None) -> ui.Tag:
-    """Create a data table"""
+def create_data_table(
+    data: list,
+    headers: list = None,
+    *,
+    scroll: bool = False,
+) -> ui.Tag:
+    """Create a data table. Use scroll=True for a capped-height preview with sticky headers."""
     
     if headers is None:
         headers = [f"Columna {i+1}" for i in range(len(data[0]) if data else 0)]
@@ -124,6 +129,10 @@ def create_data_table(data: list, headers: list = None) -> ui.Tag:
                 *[ui.tags.td(str(cell)) for cell in row]
             )
         )
+
+    container_class = (
+        "table-container table-container--scroll" if scroll else "table-container"
+    )
     
     return ui.div(
         ui.tags.table(
@@ -131,7 +140,7 @@ def create_data_table(data: list, headers: list = None) -> ui.Tag:
             ui.tags.tbody(*table_rows),
             class_="data-table"
         ),
-        class_="table-container"
+        class_=container_class
     )
 
 def create_file_upload_area(

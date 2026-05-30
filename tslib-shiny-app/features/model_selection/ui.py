@@ -72,7 +72,7 @@ def render_model_selection_ui(
                 ui.output_ui("execution_summary"),
                 ui.output_ui("spark_parallel_status_ui"),
                 ui.div(
-                    ui.tags.h6("Registro de la corrida", class_="mt-3 mb-2"),
+                    ui.tags.h6("Logs de ejecución", class_="mt-3 mb-2"),
                     ui.output_ui("execution_log"),
                     class_="mb-2",
                 ),

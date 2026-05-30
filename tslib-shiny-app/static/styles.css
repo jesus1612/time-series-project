@@ -637,8 +637,24 @@ input[type="number"].shiny-bound-input:focus {
 .table-container {
   background-color: var(--bg-card);
   border-radius: var(--radius-lg);
-  overflow: hidden;
   box-shadow: var(--shadow-sm);
+}
+
+.table-container--scroll {
+  max-height: 400px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-tertiary);
+  padding: 0;
+}
+
+.table-container--scroll .data-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background-color: var(--bg-secondary);
+  box-shadow: 0 1px 0 var(--border-color);
 }
 
 .table {
@@ -873,35 +889,24 @@ input[type="number"].shiny-bound-input:focus {
 .align-center { align-items: center; }
 
 /* Data preview styling */
-.table-container {
-  background-color: var(--bg-tertiary);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-lg);
-  padding: var(--spacing-md);
-  max-height: 400px;
-  overflow: auto;
-}
-
 .data-table {
   width: 100%;
   border-collapse: collapse;
   color: var(--text-primary);
-  background-color: var(--bg-tertiary);
+  background-color: transparent;
 }
 
 .data-table thead th {
-  position: sticky;
-  top: 0;
   background-color: var(--bg-secondary);
   color: var(--text-primary);
-  padding: var(--spacing-sm);
+  padding: var(--spacing-sm) var(--spacing-md);
   border-bottom: 1px solid var(--border-color);
   text-align: left;
   white-space: nowrap;
 }
 
 .data-table tbody td {
-  padding: var(--spacing-sm);
+  padding: var(--spacing-sm) var(--spacing-md);
   border-bottom: 1px solid var(--border-color);
   color: var(--text-secondary);
   white-space: nowrap;
@@ -937,6 +942,35 @@ input[type="number"].shiny-bound-input:focus {
   border-radius: var(--radius-lg);
   background-color: var(--bg-tertiary);
   color: var(--text-secondary);
+}
+
+.execution-log-list {
+  max-height: 220px;
+  overflow-y: auto;
+  padding: var(--spacing-sm) var(--spacing-md);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-tertiary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+}
+
+.execution-log-line {
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+  line-height: 1.45;
+  padding: 2px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.execution-log-line:last-child {
+  border-bottom: none;
+  color: var(--text-primary);
+}
+
+.execution-log-empty {
+  margin: 0;
 }
 
 /* Benchmark dashboard — five-tone palette aligns with matplotlib figures */

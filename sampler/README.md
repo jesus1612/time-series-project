@@ -27,8 +27,8 @@ This folder lives in the unified repository [time-series-project](https://github
 | `large_synthetic_50k.csv` | Same, 50k rows. |
 | `arima_eval_benchmark.csv` | **Recommended for ARIMA quality checks**: ~960 daily points, no NaN; integrated ARMA(1,1) on differences (informal ARIMA(1,1,1)-style DGP with φ≈0.65, θ≈0.40, σ=1, level 100). Good for RMSE/MAPE on hold-out and comparing linear vs Spark workflow. |
 | `sarima_eval_benchmark.csv` | **Recommended for SARIMA**: 240 monthly points (`date`, `sales`), clear seasonality with **m = 12**, slight trend + ARMA(1,1) noise; uniform `YYYY-MM-DD`, no NaN. Use periodo estacional 12 (o auto). |
-| `validation_block_missing_nan.csv` | **QA — bloqueo faltantes**: 120 filas con 5 celdas vacías en `y` (tras cargar → NaN). |
-| `validation_block_corrupt.csv` | **QA — bloqueo corruptos**: texto inválido (`N/A`, `ERROR_SENSOR`, …) e `inf` / `-inf` en `y`. |
+| `validation_block_missing_nan.csv` | **QA — bloqueo faltantes**: 120 filas; `y` con 5 huecos, **`m` limpia**. |
+| `validation_block_corrupt.csv` | **QA — bloqueo corruptos**: texto/`inf` en **`y`**, **`m` limpia**. |
 | `validation_block_too_short.csv` | **QA — bloqueo serie corta**: 49 filas (< mínimo = 50). |
 
 Regenerar los tres de bloqueo:
