@@ -74,6 +74,7 @@ class ParallelARMAWorkflow:
         acf_pacf_max_lag: Optional[int] = None,
         full_sample_reconcile: bool = True,
         full_sample_reconcile_top_k: int = 12,
+        fixed_order: Optional[Tuple[int, ...]] = None,
     ):
         if not check_spark_availability():
             from .ensure import DISTRIBUTED_REQUIRES_SPARK
@@ -150,6 +151,13 @@ class ParallelARMAWorkflow:
         self._acf_pacf_max_lag = acf_pacf_max_lag
         self._full_sample_reconcile = bool(full_sample_reconcile)
         self._full_sample_reconcile_top_k = max(1, int(full_sample_reconcile_top_k))
+        if fixed_order is not None:
+            fo = tuple(int(x) for x in fixed_order)
+            if len(fo) != 2:
+                raise ValueError("fixed_order for ARMA must be (p, q)")
+            self._fixed_order: Optional[Tuple[int, ...]] = fo
+        else:
+            self._fixed_order = None
 
     # --- Step 1: same stationarity loop as ParallelARIMAWorkflow -----------------
     def _calculate_variance_growth(self, data: np.ndarray) -> float:
@@ -922,27 +930,37 @@ class ParallelARMAWorkflow:
             working_data = y
 
         cfg = self._determine_parameter_ranges(n)
-        cfg = self._apply_grid_mode(cfg, working_data, d_prep, n)
         self._config.update(cfg)
         self.results_["config"] = dict(self._config, grid_mode=self._grid_mode, d_max=self._d_max)
 
-        pq_list = self._pq_pairs(int(cfg["max_p"]), int(cfg["max_q"]))
-        self.results_["step2_3_grid"] = {
-            "max_p": cfg["max_p"],
-            "max_q": cfg["max_q"],
-            "pq_list": pq_list,
-        }
+        if self._fixed_order is not None:
+            best_p, best_q = int(self._fixed_order[0]), int(self._fixed_order[1])
+            self._config["fixed_order"] = self._fixed_order
+            self.order_ = (best_p, best_q)
+            if self.verbose:
+                print(f"\n  Orden fijo (manual): ARMA({best_p},{best_q})")
+        else:
+            cfg = self._apply_grid_mode(cfg, working_data, d_prep, n)
+            self._config.update(cfg)
+            self.results_["config"] = dict(self._config, grid_mode=self._grid_mode, d_max=self._d_max)
 
-        sliding_windows = self._create_sliding_windows(
-            working_data, cfg["num_sliding_windows"], cfg["overlap_sliding"]
-        )
-        slide_df = self._fit_sliding_spark(sliding_windows, pq_list)
-        best_p, best_q, conf = self._select_global_pq(slide_df)
-        if self._full_sample_reconcile:
-            best_p, best_q, conf = self._reconcile_full_sample(
-                working_data, best_p, best_q, conf
+            pq_list = self._pq_pairs(int(cfg["max_p"]), int(cfg["max_q"]))
+            self.results_["step2_3_grid"] = {
+                "max_p": cfg["max_p"],
+                "max_q": cfg["max_q"],
+                "pq_list": pq_list,
+            }
+
+            sliding_windows = self._create_sliding_windows(
+                working_data, cfg["num_sliding_windows"], cfg["overlap_sliding"]
             )
-        self.order_ = (best_p, best_q)
+            slide_df = self._fit_sliding_spark(sliding_windows, pq_list)
+            best_p, best_q, conf = self._select_global_pq(slide_df)
+            if self._full_sample_reconcile:
+                best_p, best_q, conf = self._reconcile_full_sample(
+                    working_data, best_p, best_q, conf
+                )
+            self.order_ = (best_p, best_q)
 
         fixed_w = self._create_fixed_windows(working_data, cfg["num_fixed_windows"])
         self._backtest(fixed_w, best_p, best_q)

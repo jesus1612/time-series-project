@@ -727,6 +727,118 @@ class TSLibService:
         )
         return workflow, forecast, timing
 
+    def _fit_parallel_workflow_pipeline(
+        self,
+        fit_workflow_fn: Callable[[], Any],
+        steps: int,
+    ) -> Tuple[Any, Dict[str, Any], Dict[str, float]]:
+        """Shared fit + forecast pipeline with timing metadata (AR/MA/ARMA/SARIMA)."""
+        from tslib.utils.timing_tracker import TimingTracker
+
+        pipeline = TimingTracker("paralelo_pipeline")
+        pipeline.start()
+        with pipeline.step("paralelo_workflow_fit"):
+            workflow = fit_workflow_fn()
+        with pipeline.step("paralelo_workflow_forecast"):
+            forecast = self.get_parallel_arima_forecast(
+                workflow, steps=steps, return_conf_int=True
+            )
+        timing = pipeline.finish()
+        setattr(workflow, "pipeline_timing_", timing)
+        setattr(workflow, "workflow_step_timing_", self.get_workflow_spark_timing(workflow))
+        pipeline.log_summary_block("resumen paralelo (fit + forecast)", timing)
+        TimingTracker("paralelo_workflow_detalle").log_summary_block(
+            "detalle pasos dentro del workflow",
+            getattr(workflow, "workflow_step_timing_", {}) or {},
+        )
+        return workflow, forecast, timing
+
+    def fit_parallel_ar_pipeline(
+        self,
+        data: np.ndarray,
+        steps: int = 10,
+        validation_report: Optional[Dict[str, Any]] = None,
+        grid_mode: str = "acf_pacf",
+        fixed_order: Optional[Tuple[int, ...]] = None,
+    ) -> Tuple[Any, Dict[str, Any], Dict[str, float]]:
+        data_clean = _require_complete_numeric_series(data)
+
+        def _fit() -> Any:
+            return self.fit_parallel_ar(
+                data=data_clean,
+                verbose=False,
+                validation_report=validation_report,
+                grid_mode=grid_mode,
+                fixed_order=fixed_order,
+            )
+
+        return self._fit_parallel_workflow_pipeline(_fit, steps)
+
+    def fit_parallel_ma_pipeline(
+        self,
+        data: np.ndarray,
+        steps: int = 10,
+        validation_report: Optional[Dict[str, Any]] = None,
+        grid_mode: str = "acf_pacf",
+        fixed_order: Optional[Tuple[int, ...]] = None,
+    ) -> Tuple[Any, Dict[str, Any], Dict[str, float]]:
+        data_clean = _require_complete_numeric_series(data)
+
+        def _fit() -> Any:
+            return self.fit_parallel_ma(
+                data=data_clean,
+                verbose=False,
+                validation_report=validation_report,
+                grid_mode=grid_mode,
+                fixed_order=fixed_order,
+            )
+
+        return self._fit_parallel_workflow_pipeline(_fit, steps)
+
+    def fit_parallel_arma_pipeline(
+        self,
+        data: np.ndarray,
+        steps: int = 10,
+        validation_report: Optional[Dict[str, Any]] = None,
+        grid_mode: str = "acf_pacf",
+        fixed_order: Optional[Tuple[int, ...]] = None,
+    ) -> Tuple[Any, Dict[str, Any], Dict[str, float]]:
+        data_clean = _require_complete_numeric_series(data)
+
+        def _fit() -> Any:
+            return self.fit_parallel_arma(
+                data=data_clean,
+                verbose=False,
+                validation_report=validation_report,
+                grid_mode=grid_mode,
+                fixed_order=fixed_order,
+            )
+
+        return self._fit_parallel_workflow_pipeline(_fit, steps)
+
+    def fit_parallel_sarima_pipeline(
+        self,
+        data: np.ndarray,
+        steps: int = 10,
+        seasonal_period: int = 12,
+        validation_report: Optional[Dict[str, Any]] = None,
+        grid_mode: str = "acf_pacf",
+        fixed_order: Optional[Tuple[int, ...]] = None,
+    ) -> Tuple[Any, Dict[str, Any], Dict[str, float]]:
+        data_clean = _require_complete_numeric_series(data)
+
+        def _fit() -> Any:
+            return self.fit_parallel_sarima(
+                data=data_clean,
+                seasonal_period=seasonal_period,
+                verbose=False,
+                validation_report=validation_report,
+                grid_mode=grid_mode,
+                fixed_order=fixed_order,
+            )
+
+        return self._fit_parallel_workflow_pipeline(_fit, steps)
+
     def fit_sequential_arima(
         self,
         data: np.ndarray,
@@ -1303,11 +1415,12 @@ class TSLibService:
         seasonal_period: int = 12,
         verbose: bool = True,
         validation_report: Optional[Dict[str, Any]] = None,
-        grid_mode: str = "auto_n",
+        grid_mode: str = "acf_pacf",
         manual_max_p: Optional[int] = None,
         manual_max_q: Optional[int] = None,
         manual_max_P: Optional[int] = None,
         manual_max_Q: Optional[int] = None,
+        fixed_order: Optional[Tuple[int, ...]] = None,
     ) -> Any:
         """Fit SARIMA via Spark ``ParallelSARIMAWorkflow``."""
         if not PARALLEL_SARIMA_AVAILABLE or ParallelSARIMAWorkflow is None:
@@ -1325,10 +1438,29 @@ class TSLibService:
             wf_kw["manual_max_q"] = manual_max_q
             wf_kw["manual_max_P"] = manual_max_P
             wf_kw["manual_max_Q"] = manual_max_Q
+        if fixed_order is not None:
+            wf_kw["fixed_order"] = tuple(int(x) for x in fixed_order)
         workflow = ParallelSARIMAWorkflow(**wf_kw)
         workflow.fit(data_clean)
         setattr(workflow, "backend_", "spark")
         return workflow
+
+    def fit_sarima_manual(
+        self,
+        data: np.ndarray,
+        order: Tuple[int, int, int, int, int, int, int],
+    ) -> SARIMAModel:
+        """TSLib SARIMA on full sample with a fixed 7-tuple order."""
+        p, d, q, P, D, Q, m = [int(x) for x in order]
+        model = SARIMAModel(
+            order=(p, d, q, P, D, Q, m),
+            seasonal_period=m,
+            auto_select=False,
+            validation=False,
+            n_jobs=1,
+        )
+        model.fit(_require_complete_numeric_series(data))
+        return model
 
     def fit_sarima_aligned_to_parallel_workflow(self, workflow: Any) -> SARIMAModel:
         """TSLib SARIMA on ``working_data_`` with the order selected by the Spark workflow."""
@@ -1355,8 +1487,9 @@ class TSLibService:
         data: np.ndarray,
         verbose: bool = True,
         validation_report: Optional[Dict[str, Any]] = None,
-        grid_mode: str = "auto_n",
+        grid_mode: str = "acf_pacf",
         manual_max_p: Optional[int] = None,
+        fixed_order: Optional[Tuple[int, ...]] = None,
     ) -> Any:
         """
         Fit classic AR(p) via Spark ``ParallelARWorkflow`` (same staged methodology as ARIMA, MA order 0).
@@ -1369,6 +1502,8 @@ class TSLibService:
         wf_kw: Dict[str, Any] = {"verbose": verbose, "grid_mode": grid_mode}
         if grid_mode == "manual":
             wf_kw["manual_max_p"] = manual_max_p
+        if fixed_order is not None:
+            wf_kw["fixed_order"] = tuple(int(x) for x in fixed_order)
         workflow = ParallelARWorkflow(**wf_kw)
         workflow.fit(data_clean)
         setattr(workflow, "backend_", "spark")
@@ -1379,8 +1514,9 @@ class TSLibService:
         data: np.ndarray,
         verbose: bool = True,
         validation_report: Optional[Dict[str, Any]] = None,
-        grid_mode: str = "auto_n",
+        grid_mode: str = "acf_pacf",
         manual_max_q: Optional[int] = None,
+        fixed_order: Optional[Tuple[int, ...]] = None,
     ) -> Any:
         """
         Fit classic MA(q) via Spark ``ParallelMAWorkflow`` (same staged methodology as ARIMA, AR order 0).
@@ -1393,6 +1529,8 @@ class TSLibService:
         wf_kw: Dict[str, Any] = {"verbose": verbose, "grid_mode": grid_mode}
         if grid_mode == "manual":
             wf_kw["manual_max_q"] = manual_max_q
+        if fixed_order is not None:
+            wf_kw["fixed_order"] = tuple(int(x) for x in fixed_order)
         workflow = ParallelMAWorkflow(**wf_kw)
         workflow.fit(data_clean)
         setattr(workflow, "backend_", "spark")
@@ -1403,9 +1541,10 @@ class TSLibService:
         data: np.ndarray,
         verbose: bool = True,
         validation_report: Optional[Dict[str, Any]] = None,
-        grid_mode: str = "auto_n",
+        grid_mode: str = "acf_pacf",
         manual_max_p: Optional[int] = None,
         manual_max_q: Optional[int] = None,
+        fixed_order: Optional[Tuple[int, ...]] = None,
     ) -> Any:
         """
         Fit classic ARMA(p,q) via Spark ``ParallelARMAWorkflow`` (same staged methodology as ARIMA, d=0).
@@ -1419,6 +1558,8 @@ class TSLibService:
         if grid_mode == "manual":
             wf_kw["manual_max_p"] = manual_max_p
             wf_kw["manual_max_q"] = manual_max_q
+        if fixed_order is not None:
+            wf_kw["fixed_order"] = tuple(int(x) for x in fixed_order)
         workflow = ParallelARMAWorkflow(**wf_kw)
         workflow.fit(data_clean)
         setattr(workflow, "backend_", "spark")
@@ -1431,7 +1572,7 @@ class TSLibService:
         order: Tuple[int, ...],
         steps: int = 10,
         validation_report: Optional[Dict[str, Any]] = None,
-        fixed_order: Optional[Tuple[int, int, int]] = None,
+        fixed_order: Optional[Tuple[int, ...]] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         """
         Fit/forecast via Spark: ARIMA uses ``ParallelARIMAWorkflow``; AR uses ``ParallelARWorkflow``;
@@ -1446,50 +1587,75 @@ class TSLibService:
 
         model_type = model_type.upper()
         if model_type == "ARIMA":
+            arima_fixed = (
+                tuple(int(x) for x in fixed_order)
+                if fixed_order is not None and len(fixed_order) == 3
+                else None
+            )
             workflow, forecast, _timing = self.fit_parallel_arima_pipeline(
                 data=data_clean,
                 steps=steps,
                 validation_report=validation_report,
-                fixed_order=fixed_order,
+                fixed_order=arima_fixed,
             )
             return workflow, forecast
 
         if model_type == "SARIMA":
             m = int(order[6]) if order is not None and len(order) >= 7 else 12
-            workflow = self.fit_parallel_sarima(
-                data=data_clean,
-                seasonal_period=m,
-                verbose=False,
-                validation_report=validation_report,
+            sarima_fixed = (
+                tuple(int(x) for x in fixed_order)
+                if fixed_order is not None and len(fixed_order) == 7
+                else None
             )
-            forecast = self.get_parallel_arima_forecast(workflow, steps=steps, return_conf_int=True)
+            workflow, forecast, _timing = self.fit_parallel_sarima_pipeline(
+                data=data_clean,
+                steps=steps,
+                seasonal_period=m,
+                validation_report=validation_report,
+                fixed_order=sarima_fixed,
+            )
             return workflow, forecast
 
         if model_type == "AR":
-            workflow = self.fit_parallel_ar(
-                data=data_clean,
-                verbose=False,
-                validation_report=validation_report,
+            ar_fixed = (
+                tuple(int(x) for x in fixed_order)
+                if fixed_order is not None and len(fixed_order) == 1
+                else None
             )
-            forecast = self.get_parallel_arima_forecast(workflow, steps=steps, return_conf_int=True)
+            workflow, forecast, _timing = self.fit_parallel_ar_pipeline(
+                data=data_clean,
+                steps=steps,
+                validation_report=validation_report,
+                fixed_order=ar_fixed,
+            )
             return workflow, forecast
 
         if model_type == "MA":
-            workflow = self.fit_parallel_ma(
-                data=data_clean,
-                verbose=False,
-                validation_report=validation_report,
+            ma_fixed = (
+                tuple(int(x) for x in fixed_order)
+                if fixed_order is not None and len(fixed_order) == 1
+                else None
             )
-            forecast = self.get_parallel_arima_forecast(workflow, steps=steps, return_conf_int=True)
+            workflow, forecast, _timing = self.fit_parallel_ma_pipeline(
+                data=data_clean,
+                steps=steps,
+                validation_report=validation_report,
+                fixed_order=ma_fixed,
+            )
             return workflow, forecast
 
         if model_type == "ARMA":
-            workflow = self.fit_parallel_arma(
-                data=data_clean,
-                verbose=False,
-                validation_report=validation_report,
+            arma_fixed = (
+                tuple(int(x) for x in fixed_order)
+                if fixed_order is not None and len(fixed_order) == 2
+                else None
             )
-            forecast = self.get_parallel_arima_forecast(workflow, steps=steps, return_conf_int=True)
+            workflow, forecast, _timing = self.fit_parallel_arma_pipeline(
+                data=data_clean,
+                steps=steps,
+                validation_report=validation_report,
+                fixed_order=arma_fixed,
+            )
             return workflow, forecast
 
         if not SPARK_GENERIC_AVAILABLE or GenericParallelProcessor is None:

@@ -137,7 +137,8 @@ class ParallelSARIMAWorkflow:
                  acf_pacf_alpha: float = 0.05,
                  acf_pacf_max_lag: Optional[int] = None,
                  full_sample_reconcile: bool = True,
-                 full_sample_reconcile_top_k: int = 15):
+                 full_sample_reconcile_top_k: int = 15,
+                 fixed_order: Optional[Tuple[int, ...]] = None):
         """Initialize parallel SARIMA workflow"""
         
         if not check_spark_availability():
@@ -225,6 +226,13 @@ class ParallelSARIMAWorkflow:
         self._acf_pacf_max_lag = acf_pacf_max_lag
         self._full_sample_reconcile = bool(full_sample_reconcile)
         self._full_sample_reconcile_top_k = max(1, int(full_sample_reconcile_top_k))
+        if fixed_order is not None:
+            fo = tuple(int(x) for x in fixed_order)
+            if len(fo) != 7:
+                raise ValueError("fixed_order for SARIMA must be (p,d,q,P,D,Q,m)")
+            self._fixed_order: Optional[Tuple[int, ...]] = fo
+        else:
+            self._fixed_order = None
 
         if self.verbose:
             print("✓ ParallelSARIMAWorkflow initialized")
@@ -2178,51 +2186,55 @@ class ParallelSARIMAWorkflow:
 
         D = self._determine_seasonal_differencing_order(working_data, d)
         
-        # STEPS 2-3: Determine parameter ranges and generate combinations
         config = self._determine_parameter_ranges(n)
-        config = self._apply_grid_mode_to_config(config, working_data, d, D, n)
         self._config.update(config)
-        self._config["grid_mode"] = self._grid_mode
-        self._config["d_max"] = self._d_max
-        self._config["D_max"] = self._D_max
-        self.results_["config"] = {
-            **self._config,
-        }
-        combinations = self._generate_parameter_combinations(
-            d,
-            D,
-            config["max_p"],
-            config["max_q"],
-            config.get("max_P", 1),
-            config.get("max_Q", 1),
-        )
-        
-        # STEP 4: Create sliding windows
-        sliding_windows = self._create_sliding_windows(
-            working_data,
-            config['num_sliding_windows'],
-            config['overlap_sliding']
-        )
-        
-        # STEP 5: Parallel fitting with Spark
-        sliding_results = self._fit_models_parallel_sliding(sliding_windows, combinations)
-        
-        # STEP 6: Select global model (sliding windows + AICc ranks)
-        best_order, confidence = self._select_global_model(sliding_results)
-        # STEP 6b: Reconcile with full-sample AIC on top-K candidates (closer to textbook ARIMA)
-        if self._full_sample_reconcile:
-            best_order, confidence = self._reconcile_order_full_sample_aic(
-                working_data, best_order, confidence
+
+        if self._fixed_order is not None:
+            best_order = tuple(int(x) for x in self._fixed_order)
+            self._config["grid_mode"] = self._grid_mode
+            self._config["fixed_order"] = best_order
+            self.results_["config"] = {**self._config}
+            self.order_ = best_order
+            if self.verbose:
+                print(f"\n  Orden fijo (manual): SARIMA{best_order}")
+        else:
+            config = self._apply_grid_mode_to_config(config, working_data, d, D, n)
+            self._config.update(config)
+            self._config["grid_mode"] = self._grid_mode
+            self._config["d_max"] = self._d_max
+            self._config["D_max"] = self._D_max
+            self.results_["config"] = {
+                **self._config,
+            }
+            combinations = self._generate_parameter_combinations(
+                d,
+                D,
+                config["max_p"],
+                config["max_q"],
+                config.get("max_P", 1),
+                config.get("max_Q", 1),
             )
-        self.order_ = best_order
+            
+            sliding_windows = self._create_sliding_windows(
+                working_data,
+                config['num_sliding_windows'],
+                config['overlap_sliding']
+            )
+            
+            sliding_results = self._fit_models_parallel_sliding(sliding_windows, combinations)
+            
+            best_order, confidence = self._select_global_model(sliding_results)
+            if self._full_sample_reconcile:
+                best_order, confidence = self._reconcile_order_full_sample_aic(
+                    working_data, best_order, confidence
+                )
+            self.order_ = best_order
         
-        # STEP 7: Create fixed windows for validation
         fixed_windows = self._create_fixed_windows(
             working_data,
             config['num_fixed_windows']
         )
         
-        # STEP 8: Backtesting
         validation_results = self._backtest_fixed_windows(fixed_windows, best_order)
         
         # STEP 9: Residual diagnostics
