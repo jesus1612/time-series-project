@@ -2719,48 +2719,46 @@ def server(input, output, session):
                         )
 
                     m_sp = int(order[6]) if order is not None and len(order) >= 7 else 12
-                    (
-                        sequential_workflow,
-                        sequential_forecast_results,
-                        time_sequential_fit_s,
-                        sequential_fit_step_timing,
-                    ) = await _run_sequential_tslib_fit(
-                        "SARIMA",
-                        data,
-                        spark_fixed,
-                        forecast_steps,
-                        include_conf,
-                        seasonal_period=m_sp,
-                    )
+                    sequential_forecast_results = None
+                    await log("Ajuste secuencial (SARIMA, TSLib sin Spark)…")
+                    t_seq0 = time.perf_counter()
+                    try:
+                        sequential_workflow = tslib_service.fit_sequential_sarima(
+                            np.asarray(data, dtype=float),
+                            seasonal_period=m_sp,
+                            verbose=False,
+                            grid_mode="acf_pacf",
+                            fixed_order=spark_fixed,
+                        )
+                        time_sequential_fit_s = float(time.perf_counter() - t_seq0)
+                        sequential_fit_step_timing = dict(
+                            getattr(sequential_workflow, "linear_timing_", None) or {}
+                        )
+                        so = getattr(sequential_workflow, "order", None)
+                        if so is not None:
+                            await log(f"Secuencial listo · {order_label('SARIMA', so)}")
+                        else:
+                            await log("Secuencial listo")
+                    except Exception as e:
+                        logger.error("SARIMA sequential failed: %s", e)
+                        logger.error(traceback.format_exc())
+                        await log(short_error("Secuencial", e))
+                        sequential_workflow = None
+                        time_sequential_fit_s = None
+                        sequential_fit_step_timing = {}
 
                     await log("Ajuste tradicional…")
 
                     def _fit_traditional_sarima():
+                        manual_order = None
                         if not auto_select and order is not None and len(order) == 7:
-                            manual = tuple(int(x) for x in order)
-                            if parallel_workflow is not None and getattr(
-                                parallel_workflow, "working_data_", None
-                            ) is not None:
-                                return tslib_service.fit_sarima_aligned_to_parallel_workflow(
-                                    parallel_workflow
-                                )
-                            return tslib_service.fit_sarima_manual(
-                                np.asarray(data, dtype=float), manual
-                            )
-                        if parallel_workflow is not None and getattr(
-                            parallel_workflow, "working_data_", None
-                        ) is not None:
-                            return tslib_service.fit_sarima_aligned_to_parallel_workflow(
-                                parallel_workflow
-                            )
-                        sm_order = (
-                            tuple(int(x) for x in parallel_workflow.order_)
-                            if parallel_workflow is not None
-                            and getattr(parallel_workflow, "order_", None) is not None
-                            else (1, 1, 1, 1, 1, 1, 12)
-                        )
-                        return tslib_service.fit_sarima_manual(
-                            np.asarray(data, dtype=float), sm_order
+                            manual_order = tuple(int(x) for x in order)
+                        return tslib_service.fit_traditional_sarima(
+                            np.asarray(data, dtype=float),
+                            auto_select=auto_select,
+                            order=manual_order,
+                            seasonal_period=m_sp,
+                            parallel_workflow=parallel_workflow,
                         )
 
                     t_lin0 = time.perf_counter()
@@ -3303,11 +3301,7 @@ def server(input, output, session):
                     else None
                 )
                 new_state["parallel_forecast_results"] = parallel_forecast_results
-                new_state["sequential_forecast_results"] = (
-                    locals().get("sequential_forecast_results")
-                    if model_type in ("SARIMA", "AR", "MA", "ARMA")
-                    else None
-                )
+                new_state["sequential_forecast_results"] = None
                 new_state["runtime_warnings"] = runtime_msgs
                 linear_fc = forecast_results.get("forecast", []) if forecast_results else []
                 parallel_fc = parallel_forecast_results.get("forecast", []) if parallel_forecast_results else []
@@ -3344,7 +3338,7 @@ def server(input, output, session):
                         exec_meta["error_metrics_parallel"] = tslib_service.get_parallel_backtest_metrics(
                             parallel_workflow
                         )
-                    if model_type != "ARIMA" and sequential_workflow is not None:
+                    if model_type not in ("ARIMA", "SARIMA") and sequential_workflow is not None:
                         seq_inner = getattr(sequential_workflow, "_workflow", sequential_workflow)
                         exec_meta["error_metrics_sequential"] = (
                             tslib_service.get_parallel_backtest_metrics(seq_inner)

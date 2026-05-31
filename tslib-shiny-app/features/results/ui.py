@@ -18,18 +18,8 @@ def render_results_ui() -> ui.Tag:
             ),
             # Metrics
             ui.div(
-                ui.tags.h5("Métricas de evaluación (tradicional vs paralelo):"),
+                ui.tags.h5("Métricas de evaluación:"),
                 ui.output_ui("metrics_cards"),
-                class_="mb-4"
-            ),
-            ui.div(
-                ui.tags.h5("Complejidad del modelo (secuencial vs paralelo):"),
-                ui.tags.p(
-                    "Criterios de información y orden entre el workflow TSLib secuencial "
-                    "(ventanas, driver) y el paralelo Spark.",
-                    class_="text-muted small mb-1",
-                ),
-                ui.output_ui("complexity_metrics_cards"),
                 class_="mb-4"
             ),
             ui.div(

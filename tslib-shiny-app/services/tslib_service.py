@@ -1610,6 +1610,66 @@ class TSLibService:
         model.fit(y)
         return model
 
+    def fit_traditional_sarima(
+        self,
+        data: np.ndarray,
+        *,
+        auto_select: bool,
+        order: Optional[Tuple[int, int, int, int, int, int, int]] = None,
+        seasonal_period: int = 12,
+        parallel_workflow: Optional[Any] = None,
+    ) -> SARIMAModel:
+        """
+        Traditional SARIMA reference route — independent of Spark / sequential TSLib.
+
+        Used only for results (``fitted_model``, forecasts, error metrics vs parallel).
+        Auto-select: ``SARIMAModel`` with ``auto_select=True``; ``parallel_workflow`` is
+        passed only for search caps (max_p/max_q/max_P/max_Q/max_d/max_D), never to force
+        the Spark order. Manual: fixed 7-tuple on the raw series.
+        """
+        y = _require_complete_numeric_series(np.asarray(data, dtype=float))
+        m = int(seasonal_period)
+        if auto_select or order is None or len(order) != 7:
+            kw: Dict[str, Any] = {
+                "auto_select": True,
+                "seasonal_period": m,
+                "validation": False,
+                "n_jobs": 1,
+            }
+            cfg: Dict[str, Any] = {}
+            if parallel_workflow is not None:
+                cfg = dict(getattr(parallel_workflow, "_config", None) or {})
+                results_cfg = (getattr(parallel_workflow, "results_", None) or {}).get(
+                    "config"
+                ) or {}
+                cfg = {**cfg, **results_cfg}
+            for key in ("max_p", "max_q", "max_d", "max_P", "max_Q", "max_D"):
+                if cfg.get(key) is not None:
+                    kw[key] = int(cfg[key])
+            model = SARIMAModel(**kw)
+            model.fit(y)
+            return model
+        manual = tuple(int(x) for x in order)
+        return self.fit_sarima_manual(y, manual)
+
+    def fit_sequential_sarima(
+        self,
+        data: np.ndarray,
+        seasonal_period: int = 12,
+        verbose: bool = False,
+        grid_mode: str = "acf_pacf",
+        fixed_order: Optional[Tuple[int, ...]] = None,
+    ) -> TSLibSequentialWorkflowFitted:
+        """Sequential TSLib SARIMA (11 steps, sliding windows, driver only). Complexity only."""
+        return self.fit_sequential_model(
+            model_type="SARIMA",
+            data=data,
+            verbose=verbose,
+            grid_mode=grid_mode,
+            fixed_order=fixed_order,
+            seasonal_period=int(seasonal_period),
+        )
+
     def fit_parallel_ar(
         self,
         data: np.ndarray,
