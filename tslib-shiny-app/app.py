@@ -14,10 +14,29 @@ from shiny import App, ui, reactive, render
 _APP_STATIC = Path(__file__).resolve().parent / "static"
 
 logger = logging.getLogger(__name__)
+
+
+class _TSLibCompactFormatter(logging.Formatter):
+    """Shorter terminal lines for tslib engine loggers."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        if record.name.startswith("tslib."):
+            return record.getMessage()
+        return super().format(record)
+
+
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
+for _tslib_log in ("tslib.spark", "tslib.arima.timing"):
+    _lh = logging.getLogger(_tslib_log)
+    _lh.propagate = True
+    if not _lh.handlers:
+        _h = logging.StreamHandler()
+        _h.setFormatter(_TSLibCompactFormatter())
+        _lh.addHandler(_h)
+        _lh.propagate = False
 from components.stepper import StepperComponent
 from components.layout import (
     create_app_layout,

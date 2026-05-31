@@ -93,14 +93,22 @@ def log_spark_runtime_info(
     reused: bool = False,
 ) -> Dict[str, Any]:
     """
-    Emit Spark runtime summary to terminal and logger ``tslib.spark``.
+    Emit Spark runtime summary to logger ``tslib.spark``.
 
-    ``default_parallelism`` is what workflows use for ``repartition`` caps
-    (see ``ParallelARIMAWorkflow`` step 6).
+    Compact mode (default): one line on new sessions; silent when reused.
     """
     info = describe_spark_runtime(spark)
     master = info["master"]
     dp = info["default_parallelism"]
+
+    if not _VERBOSE:
+        if reused:
+            return info
+        slots = info["local_master_slots"] or dp
+        drv = info["driver_memory"] or "—"
+        exe = info["executor_memory"] or "—"
+        _emit(f"{_PREFIX} Spark · {master} · {slots} hilos · mem {drv}/{exe}")
+        return info
 
     lines = [
         f"{_PREFIX} source={source} session_reused={reused}",
@@ -169,6 +177,16 @@ def log_spark_workflow_windows(
     Call after windows are materialized in ``ParallelARIMAWorkflow.fit``.
     """
     total_sliding_fits = int(sliding_windows_count) * int(num_combinations)
+    order_str = f" · orden ARIMA{order}" if order is not None else ""
+    mode_label = "secuencial" if execution_mode == "sequential" else "spark"
+
+    if not _VERBOSE:
+        _emit(
+            f"{_PREFIX} Rejilla · {n_obs} obs · {num_combinations} órdenes · "
+            f"~{total_sliding_fits} ajustes · {mode_label}{order_str}"
+        )
+        return
+
     lines = [
         f"{_PREFIX} ventanas | n_obs={n_obs}  grid_mode={grid_mode}  d={d}  "
         f"max_p={max_p}  max_q={max_q}",

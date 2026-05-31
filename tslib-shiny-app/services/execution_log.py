@@ -126,6 +126,8 @@ def _is_jvm_noise(text: str) -> bool:
 
 
 def _format_spark_init(body: str) -> Optional[str]:
+    if body.startswith("Spark ·") or body.startswith("Rejilla ·"):
+        return body
     if body.startswith("source="):
         if "session_reused=True" in body:
             return None
@@ -182,6 +184,14 @@ def _format_timing(body: str) -> Optional[str]:
         return None
     if body.startswith("—") or body.startswith("  "):
         return None
+
+    compact = re.match(r"(\S+) · ([0-9.]+)s total(?: \((.+)\))?", body)
+    if compact:
+        route, seconds, _detail = compact.groups()
+        if route in _SKIP_TIMING_ROUTES:
+            return None
+        label = _ROUTE_LABELS.get(route, route.replace("_", " "))
+        return f"{label} · {float(seconds):.1f}s total"
 
     total_match = re.match(r"(\S+) \| TOTAL: ([0-9.]+)s", body)
     if total_match:
