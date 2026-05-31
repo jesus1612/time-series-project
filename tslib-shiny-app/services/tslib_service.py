@@ -169,11 +169,11 @@ class PmdarimaFittedARIMA:
         self.linear_timing_: Dict[str, float] = {}
         self._inverse_forecast_fn = inverse_forecast_fn
         self.backend_ = "pmdarima"
-        from tslib.benchmarks.arima_evaluation import _pmdarima_metric
+        from tslib.utils.pmdarima_helpers import pmdarima_metric
 
         self._fitted_params = {
-            "aic": _pmdarima_metric(model, "aic"),
-            "bic": _pmdarima_metric(model, "bic"),
+            "aic": pmdarima_metric(model, "aic"),
+            "bic": pmdarima_metric(model, "bic"),
         }
 
     def predict(
@@ -207,9 +207,9 @@ class PmdarimaFittedARIMA:
         return mean, (lower, upper)
 
     def get_residuals(self) -> np.ndarray:
-        from tslib.benchmarks.arima_evaluation import _pmdarima_residuals
+        from tslib.utils.pmdarima_helpers import pmdarima_residuals
 
-        return _pmdarima_residuals(self._model)
+        return pmdarima_residuals(self._model)
 
 
 class TSLibSequentialWorkflowFitted:
@@ -487,9 +487,9 @@ class TSLibService:
                     error_action="ignore",
                     trace=False,
                 )
-        from tslib.benchmarks.arima_evaluation import _pmdarima_order_tuple
+        from tslib.utils.pmdarima_helpers import pmdarima_order_tuple
 
-        order = _pmdarima_order_tuple(model)
+        order = pmdarima_order_tuple(model)
         linear_timing = tracker.finish()
         tracker.log_summary_block("resumen lineal (fit auto_arima)", linear_timing)
         out = PmdarimaFittedARIMA(

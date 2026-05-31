@@ -50,11 +50,6 @@ from features.upload.ui import render_upload_ui
 from features.visualization.ui import render_visualization_ui
 from features.model_selection.ui import render_model_selection_ui
 from features.results.ui import render_results_ui
-from features.benchmark.ui import render_benchmark_ui
-from features.benchmark.server import register_benchmark_server
-
-# Set True to show the benchmark nav tab again.
-_SHOW_BENCHMARK_TAB = False
 
 from services.tslib_service import TSLibService, run_with_recorded_warnings
 from services.execution_log import (
@@ -312,23 +307,6 @@ app_ui = ui.page_fluid(
                         class_="container-fluid",
                     ),
                 ),
-                *(
-                    [
-                        ui.nav_panel(
-                            "Series temporales paralelas",
-                            create_app_layout(
-                                title="Series temporales paralelas",
-                                subtitle="Benchmark y comparativas ARIMA",
-                            ),
-                            ui.div(
-                                render_benchmark_ui(),
-                                class_="container-fluid mt-4",
-                            ),
-                        ),
-                    ]
-                    if _SHOW_BENCHMARK_TAB
-                    else []
-                ),
             ]
         ),
         title="Análisis de series temporales",
@@ -359,26 +337,6 @@ def server(input, output, session):
         "auto_select": True,
         "execution_metadata": {},
         "runtime_warnings": [],
-        # Benchmark specific state
-        "bench_status": "idle",
-        "bench_plot": None,
-        "bench_results": None,
-        "bench_error": None,
-        "arima_bench_status": "idle",
-        "arima_bench_error": None,
-        "arima_bench_perf_fig": None,
-        "arima_bench_acc_fig": None,
-        "arima_bench_summary": None,
-        # Unified benchmark tab (fb_*)
-        "fb_status": "idle",
-        "fb_error": None,
-        "fb_perf_time_fig": None,
-        "fb_perf_speedup_fig": None,
-        "fb_acc_fig": None,
-        "fb_diag_fig": None,
-        "fb_horizon_fig": None,
-        "fb_elbow_fig": None,
-        "fb_summary_text": None,
         # Large local CSV (chunked validation / tail modeling)
         "data_source_mode": "upload",
         "data_path": None,
@@ -387,11 +345,7 @@ def server(input, output, session):
         "last_modeling_value_vector": None,
     })
     uploaded_dataframe = reactive.Value(None)
-    
-    # Register benchmark server logic (only when tab is visible)
-    if _SHOW_BENCHMARK_TAB:
-        register_benchmark_server(input, output, session, app_state)
-    
+
     # Initialize TSLib service
     tslib_service = TSLibService()
 

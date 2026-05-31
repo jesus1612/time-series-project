@@ -1,7 +1,7 @@
 # TSLib - Time Series Library Makefile
 # Comprehensive build and development automation
 
-.PHONY: help venv prepare-test install install-spark install-dev test test-coverage test-spark benchmark clean format lint docs examples check-version setup-spark-parallel demo-parallel
+.PHONY: help venv prepare-test install install-spark install-dev test test-coverage test-spark clean format lint docs check-version setup-spark-parallel demo-parallel demo-parallel-spark
 
 # Default target
 help:
@@ -16,14 +16,12 @@ help:
 	@echo "  demo-parallel        - Run parallel ARIMA workflow demo"
 	@echo "  venv           - Create ./venv if missing (python3 -m venv)"
 	@echo "  prepare-test   - venv + pip deps (core, PySpark, pytest/statsmodels dev)"
-	@echo "  test           - prepare-test + full pytest (tests/benchmark, Java auto)"
+	@echo "  test           - prepare-test + full pytest (Java auto si hay JDK 17+)"
 	@echo "  test-coverage  - prepare-test + pytest with coverage"
-	@echo "  test-spark     - Run Spark-specific tests"
-	@echo "  benchmark      - Run performance benchmarks"
+	@echo "  test-spark     - Workflow tests Spark (Java 17+)"
 	@echo "  format         - Format code with black"
 	@echo "  lint           - Lint code with flake8"
 	@echo "  docs           - Generate documentation"
-	@echo "  examples       - Run all example scripts (AR, MA, ARMA, ARIMA)"
 	@echo "  clean          - Clean build artifacts"
 	@echo "  check-version  - Check Python version compatibility"
 	@echo ""
@@ -87,7 +85,7 @@ install-dev: venv check-version
 
 # Testing targets (pytest runs via run_pytest_with_java.sh so Spark benchmarks use the same JDK discovery as lib_java_spark.sh)
 test: prepare-test
-	@echo "Ejecutando toda la suite (unitarios + integración + tests/benchmark)..."
+	@echo "Ejecutando suite de regresión..."
 	bash scripts/run_pytest_with_java.sh tests/ -v
 
 test-coverage: prepare-test
@@ -95,23 +93,20 @@ test-coverage: prepare-test
 	bash scripts/run_pytest_with_java.sh tests/ --cov=tslib --cov-report=html --cov-report=term-missing -v
 
 test-spark: prepare-test check-java
-	@echo "Running Spark-specific tests..."
-	bash scripts/run_pytest_with_java.sh tests/test_spark_comparison.py tests/test_performance_benchmark.py -v
-
-benchmark: prepare-test check-java
-	@echo "Running benchmark suite (linear vs Spark vs statsmodels per model family)..."
-	bash scripts/run_pytest_with_java.sh tests/benchmark/ -m benchmark -s --tb=short -v
-	@echo "--- Legacy Spark vs normal ARIMA (optional) ---"
-	bash scripts/run_pytest_with_java.sh tests/test_performance_benchmark.py::TestPerformanceBenchmark::test_comprehensive_benchmark -v -s
+	@echo "Tests Spark (workflows paralelos)..."
+	bash scripts/run_pytest_with_java.sh \
+		tests/test_parallel_arima_workflow.py \
+		tests/test_parallel_sarima_workflow.py \
+		-v --tb=short
 
 # Development targets
 format: venv check-version
 	@echo "Formatting code with black..."
-	venv/bin/black tslib/ tests/ examples/ --line-length 88
+	venv/bin/black tslib/ tests/ --line-length 88
 
 lint: venv check-version
 	@echo "Linting code with flake8..."
-	venv/bin/flake8 tslib/ tests/ examples/ --max-line-length 88 --ignore E203,W503
+	venv/bin/flake8 tslib/ tests/ --max-line-length 88 --ignore E203,W503
 
 # Documentation targets
 docs: check-version
@@ -124,31 +119,6 @@ docs: check-version
 		echo "# TSLib Documentation" > docs/README.md; \
 		echo "Documentation will be generated here." >> docs/README.md; \
 	fi
-
-# Example targets
-examples: venv check-version
-	@echo "Running example scripts..."
-	@echo "Running AR model example..."
-	venv/bin/python examples/ar_example.py
-	@echo ""
-	@echo "Running MA model example..."
-	venv/bin/python examples/ma_example.py
-	@echo ""
-	@echo "Running ARMA model example..."
-	venv/bin/python examples/arma_example.py
-	@echo ""
-	@echo "Running basic ARIMA example..."
-	venv/bin/python examples/basic_arima.py
-	@echo ""
-	@echo "Running Spark parallel ARIMA example..."
-	@if venv/bin/python -c "import pyspark" 2>/dev/null; then \
-		venv/bin/python examples/spark_parallel_arima.py; \
-	else \
-		echo "PySpark not available, skipping Spark example"; \
-	fi
-	@echo ""
-	@echo "Running internal parallelization demo..."
-	venv/bin/python examples/parallel_internal_demo.py
 
 # Cleanup targets
 clean:
@@ -173,14 +143,13 @@ quick-test: prepare-test
 	@echo "Running quick test suite..."
 	bash scripts/run_pytest_with_java.sh tests/test_arima.py -v
 
-full-test: test test-spark benchmark
+full-test: test test-spark
 	@echo "Full test suite completed!"
 
 # Performance analysis
-profile: venv check-version
-	@echo "Running performance profiling..."
-	venv/bin/python -m cProfile -o profile_output.prof examples/basic_arima.py
-	@echo "Profile saved to profile_output.prof"
+profile: venv check-version prepare-test
+	@echo "Running performance profiling (smoke test)..."
+	bash scripts/run_pytest_with_java.sh tests/test_arima.py -v --durations=5
 
 # Version and compatibility checks
 check-deps: venv check-version
@@ -217,8 +186,7 @@ help-test:
 	@echo "  make prepare-test   - Install venv + deps needed for tests (run once or after pull)"
 	@echo "  make test           - prepare-test + full pytest (Spark si hay JDK 17+)"
 	@echo "  make test-coverage  - prepare-test + pytest with coverage report"
-	@echo "  make test-spark     - Run Spark-specific tests only (requires Java 17+)"
-	@echo "  make benchmark      - Run performance benchmarks (requires Java 17+)"
+	@echo "  make test-spark     - Workflow tests Spark (requires Java 17+)"
 	@echo "  make quick-test     - Run basic tests only"
 
 # Java installation commands
@@ -331,39 +299,15 @@ setup-spark-parallel: venv check-version
 		exit 1; \
 	fi
 
-# Run the parallel ARIMA workflow demo
-demo-parallel: venv check-version
+# Run sequential ARIMA workflow smoke test (no standalone examples/)
+demo-parallel: prepare-test
 	@echo "=========================================="
-	@echo "Running Parallel ARIMA Workflow Demo"
+	@echo "Sequential ARIMA workflow smoke test"
 	@echo "=========================================="
 	@echo ""
-	@if [ -d "/opt/homebrew/opt/openjdk@17" ]; then \
-		export PATH="/opt/homebrew/opt/openjdk@17/bin:$$PATH" && \
-		export JAVA_HOME="/opt/homebrew/opt/openjdk@17" && \
-		echo "Using Java 17 from /opt/homebrew/opt/openjdk@17" && \
-		venv/bin/python examples/spark_parallel_arima_workflow_demo.py; \
-	elif [ -d "/usr/local/opt/openjdk@17" ]; then \
-		export PATH="/usr/local/opt/openjdk@17/bin:$$PATH" && \
-		export JAVA_HOME="/usr/local/opt/openjdk@17" && \
-		echo "Using Java 17 from /usr/local/opt/openjdk@17" && \
-		venv/bin/python examples/spark_parallel_arima_workflow_demo.py; \
-	else \
-		echo "✗ Java 17 not found. Please run 'make setup-spark-parallel' first."; \
-		exit 1; \
-	fi
+	bash scripts/run_pytest_with_java.sh tests/test_sequential_arima_workflow.py -v --tb=short
 
-# Update examples target to include parallel workflow demo
-examples-parallel: venv check-version
-	@echo "Running parallel ARIMA workflow example..."
-	@if [ -d "/opt/homebrew/opt/openjdk@17" ] || [ -d "/usr/local/opt/openjdk@17" ]; then \
-		if [ -d "/opt/homebrew/opt/openjdk@17" ]; then \
-			export PATH="/opt/homebrew/opt/openjdk@17/bin:$$PATH" && \
-			export JAVA_HOME="/opt/homebrew/opt/openjdk@17"; \
-		else \
-			export PATH="/usr/local/opt/openjdk@17/bin:$$PATH" && \
-			export JAVA_HOME="/usr/local/opt/openjdk@17"; \
-		fi && \
-		venv/bin/python examples/spark_parallel_arima_workflow_demo.py; \
-	else \
-		echo "Java 17 not found. Run 'make setup-spark-parallel' first."; \
-	fi
+# Spark parallel workflow smoke (requires Java 17+)
+demo-parallel-spark: prepare-test check-java
+	@echo "Running parallel ARIMA workflow smoke test..."
+	bash scripts/run_pytest_with_java.sh tests/test_parallel_arima_workflow.py::test_workflow_fit_smoke_and_results_keys -v --tb=short

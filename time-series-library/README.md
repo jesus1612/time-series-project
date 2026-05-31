@@ -23,7 +23,7 @@ Una librería completa de análisis de series de tiempo con implementación de m
 ## Estado actual y notas
 
 - **Librería core**: Este repo es la parte de biblioteca del proyecto de titulación; se conecta con la interfaz gráfica (tslib-shiny-app). Toda la lógica de modelos, validación, ACF/PACF y flujo paralelo con Spark vive aquí.
-- **Procesamiento paralelo**: Los ejemplos y el flujo con Spark están activos: `ParallelARIMAProcessor`, `ParallelARIMAWorkflow`, `examples/spark_parallel_arima.py` y `examples/spark_parallel_arima_workflow_demo.py` inicializan Spark y ejecutan el flujo completo. Requieren Java 17+ y `pip install -r requirements-spark.txt`.
+- **Procesamiento paralelo**: `ParallelARIMAProcessor`, `ParallelARIMAWorkflow` y workflows AR/MA/ARMA/SARIMA en `tslib.spark`. Requieren Java 17+ y `pip install -r requirements-spark.txt`. Prueba rápida: `pytest tests/test_sequential_arima_workflow.py -v`.
 - **Documentación**: La carpeta `docs/` se está reescribiendo; la referencia vigente por ahora es este README, docstrings en código y tests.
 - **Desactualizado**: Si en la app o en otro repo se usan APIs antiguas de esta librería, conviene alinear con los exports actuales de `tslib` y `tslib.spark` (ver sección Documentación más abajo).
 
@@ -262,17 +262,9 @@ time-series-library/
 │   └── utils/                 # Funciones utilitarias
 │       └── checks.py         # Verificaciones del sistema
 │
-├── examples/                  # Ejemplos de uso
-│   ├── ar_example.py         # Ejemplos comprehensivos de AR
-│   ├── ma_example.py         # Ejemplos comprehensivos de MA
-│   ├── arma_example.py       # Ejemplos comprehensivos de ARMA
-│   ├── basic_arima.py                    # Ejemplos de ARIMA
-│   ├── spark_parallel_arima.py          # Procesamiento paralelo múltiples series (PySpark)
-│   └── spark_parallel_arima_workflow_demo.py  # Demo workflow 11 pasos con Spark
-│
-├── tests/                     # Suite de tests
-│   ├── test_arima.py         # Tests de modelos
-│   ├── test_performance_benchmark.py
+├── tests/                     # Suite de regresión (core, workflows, Shiny helpers)
+│   ├── test_arima.py
+│   ├── test_parallel_arima_workflow.py
 │   └── ...
 │
 └── README.md                  # Este archivo
@@ -704,16 +696,13 @@ make dev-setup
 # Ejecutar tests
 make test                    # Todos los tests
 make test-coverage          # Con reporte de cobertura
-make test-spark             # Tests específicos de Spark
-make benchmark              # Benchmarks de rendimiento
+make test-spark             # Workflows Spark (Java 17+)
+make demo-parallel-spark      # Smoke test ParallelARIMAWorkflow
 
 # Herramientas de desarrollo
 make format                 # Formatear código con black
 make lint                   # Linter con flake8
 make clean                  # Limpiar archivos temporales
-
-# Ejemplos
-make examples               # Ejecutar scripts de ejemplo
 ```
 
 ### Comandos manuales
@@ -729,48 +718,29 @@ pytest tests/ -v
 pytest tests/ --cov=tslib --cov-report=html
 
 # Formatear código
-black tslib/ tests/ examples/
+black tslib/ tests/
 
 # Linter
-flake8 tslib/ tests/ examples/
+flake8 tslib/ tests/
 ```
 
-## Benchmarks de Rendimiento
+## Tests y rendimiento
 
-La librería incluye tests comprehensivos de rendimiento que comparan la implementación normal vs Spark:
-
-### Métricas Evaluadas
-
-- **Tiempo de ejecución**: Para diferentes tamaños de datasets (1-100 series)
-- **Escalabilidad**: Comportamiento con múltiples series temporales
-- **Uso de memoria**: Comparación Python vs Spark
-- **Precisión**: Verificación de resultados numéricamente idénticos
-- **Overhead**: Costo de inicialización de Spark
-- **Speedup**: Factor de aceleración y eficiencia
-
-### Ejecutar Benchmarks
+La suite de regresión en `tests/` cubre modelos core, workflows paralelos/secuenciales, métricas in-sample y helpers usados por Shiny. Los benchmarks pesados (Spark vs lineal, escalabilidad) se retiraron durante la auditoría del repo.
 
 ```bash
-# Benchmarks completos (requiere Java 17+)
-make benchmark
-
-# O directamente
-python tests/test_performance_benchmark.py
+make test
+make test-spark          # Java 17+
+make demo-parallel-spark   # smoke ParallelARIMAWorkflow
 ```
 
-**Nota**: Los benchmarks de Spark requieren Java 17+ instalado y configurado correctamente.
-
-### Resultados Típicos
-
-- **Punto de equilibrio**: Spark se vuelve más eficiente con 25+ series
-- **Precisión**: Resultados numéricamente idénticos entre implementaciones
-- **Escalabilidad**: Spark muestra mejor escalabilidad para datasets grandes
+Para comparativas interactivas usa la pestaña **Benchmark** en `tslib-shiny-app`.
 
 ## Documentación
 
 La documentación extendida en `docs/` se eliminó durante la auditoría del repo; se volverá a añadir cuando esté curada. Mientras tanto:
 
-- **API y uso**: docstrings en `tslib/`, ejemplos en `examples/`, tests en `tests/`
+- **API y uso**: docstrings en `tslib/` y tests en `tests/`
 - **Justificación académica**: [JUSTIFICACION_TECNICA.txt](JUSTIFICACION_TECNICA.txt) (si aplica al diseño OOP)
 
 ### API Reference Completa
@@ -882,29 +852,13 @@ results = processor.fit_multiple_arima(
 )
 ```
 
-### Ejemplos Disponibles
+### Pruebas rápidas
 
 ```bash
-# Ejecutar todos los ejemplos
-make examples
-
-# Ejemplos individuales
-python examples/ar_example.py         # AR: 4 ejemplos completos
-python examples/ma_example.py         # MA: 5 ejemplos completos
-python examples/arma_example.py       # ARMA: 5 ejemplos completos
-python examples/basic_arima.py        # ARIMA: Ejemplo básico
-
-# Con Spark
-python examples/spark_parallel_arima.py
+pytest tests/test_arima.py -v
+pytest tests/test_sequential_arima_workflow.py -v
+make test-spark
 ```
-
-Cada archivo de ejemplo incluye:
-- Generación de datos sintéticos
-- Múltiples casos de uso
-- Auto-selección de orden
-- Comparación de modelos
-- Evaluación train-test
-- Visualizaciones completas
 
 ## Contribución
 
@@ -930,9 +884,9 @@ Cada archivo de ejemplo incluye:
 # Suite completa de tests
 make full-test
 
-# Tests específicos
+# Tests específicos Spark
 make test-spark
-make benchmark
+make demo-parallel-spark
 ```
 
 ## Licencia
