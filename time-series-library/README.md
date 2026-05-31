@@ -24,7 +24,7 @@ Una librería completa de análisis de series de tiempo con implementación de m
 
 - **Librería core**: Este repo es la parte de biblioteca del proyecto de titulación; se conecta con la interfaz gráfica (tslib-shiny-app). Toda la lógica de modelos, validación, ACF/PACF y flujo paralelo con Spark vive aquí.
 - **Procesamiento paralelo**: Los ejemplos y el flujo con Spark están activos: `ParallelARIMAProcessor`, `ParallelARIMAWorkflow`, `examples/spark_parallel_arima.py` y `examples/spark_parallel_arima_workflow_demo.py` inicializan Spark y ejecutan el flujo completo. Requieren Java 17+ y `pip install -r requirements-spark.txt`.
-- **Documentación matemática**: La referencia única por modelo (solo matemática: ecuaciones, condiciones, identificación y cómo lo implementamos) está en **[docs/MATHEMATICS_BY_MODEL.md](docs/MATHEMATICS_BY_MODEL.md)**. Los documentos en `docs/modelos/` amplían con narrativa y casos de uso en español.
+- **Documentación**: La carpeta `docs/` se está reescribiendo; la referencia vigente por ahora es este README, docstrings en código y tests.
 - **Desactualizado**: Si en la app o en otro repo se usan APIs antiguas de esta librería, conviene alinear con los exports actuales de `tslib` y `tslib.spark` (ver sección Documentación más abajo).
 
 ## Requisitos y Compatibilidad
@@ -261,19 +261,6 @@ time-series-library/
 │   │
 │   └── utils/                 # Funciones utilitarias
 │       └── checks.py         # Verificaciones del sistema
-│
-├── docs/                      # Documentación
-│   ├── justificacion_arquitectura_tslib.txt   # Arquitectura / validaciones / fallos (texto plano)
-│   ├── justificacion_entrada_datos_tslib.txt # Entrada, limpieza, transformación, imputación (texto plano)
-│   ├── inventario_y_plan_capacidades_tslib.txt  # Capacidades, Spark, paralelismo, plan de comparativas
-│   ├── MATHEMATICS_BY_MODEL.md  # Referencia matemática única por modelo (ecuaciones, condiciones, implementación)
-│   ├── modelos/              # Documentación extendida por modelo (español)
-│   │   ├── AR.md            # Fundamentos del modelo AR
-│   │   ├── MA.md            # Fundamentos del modelo MA
-│   │   ├── ARMA.md          # Fundamentos del modelo ARMA
-│   │   └── ARIMA.md         # Fundamentos del modelo ARIMA
-│   ├── mathematical_foundations.md  # Fundamentos generales (ACF, PACF, MLE, métricas)
-│   └── IMPLEMENTATION_SUMMARY.md
 │
 ├── examples/                  # Ejemplos de uso
 │   ├── ar_example.py         # Ejemplos comprehensivos de AR
@@ -781,44 +768,10 @@ python tests/test_performance_benchmark.py
 
 ## Documentación
 
-### Documentación Técnica
+La documentación extendida en `docs/` se eliminó durante la auditoría del repo; se volverá a añadir cuando esté curada. Mientras tanto:
 
-#### Referencia matemática por modelo (recomendada)
-
-- **[MATHEMATICS_BY_MODEL.md](docs/MATHEMATICS_BY_MODEL.md)** — Documento único solo matemático: ecuaciones, condiciones de estacionariedad/invertibilidad, identificación (ACF/PACF) y cómo lo implementa TSLib por modelo (AR, MA, ARMA, ARIMA). Incluye el rol del procesamiento paralelo (misma matemática, ejecución distribuida).
-
-#### Documentación extendida por modelo (español)
-
-Cada modelo tiene documentación ampliada de fundamentos y casos de uso:
-
-- **[AR - Modelo Autoregresivo](docs/modelos/AR.md)**
-  - Definición: y_t = c + φ₁y_{t-1} + ... + φₚy_{t-p} + ε_t
-  - Identificación: PACF se corta en lag p
-  - Casos de uso: Economía, finanzas, series con persistencia
-
-- **[MA - Modelo de Media Móvil](docs/modelos/MA.md)**
-  - Definición: y_t = μ + ε_t + θ₁ε_{t-1} + ... + θ_qε_{t-q}
-  - Identificación: ACF se corta en lag q
-  - Casos de uso: Errores de pronóstico, shocks transitorios
-
-- **[ARMA - Modelo AR + MA](docs/modelos/ARMA.md)**
-  - Combinación de componentes AR y MA
-  - Identificación: ACF y PACF decaen gradualmente
-  - Casos de uso: Series con estructura compleja estacionaria
-
-- **[ARIMA - ARMA Integrado](docs/modelos/ARIMA.md)**
-  - ARMA con diferenciación para series no estacionarias
-  - Identificación: Tests ADF/KPSS + ACF/PACF
-  - Casos de uso: Series con tendencia, precios, PIB
-
-#### Otros Documentos
-
-- [justificacion_arquitectura_tslib.txt](docs/justificacion_arquitectura_tslib.txt) — Arquitectura, validaciones y fallos (texto plano para memoria/ensayo)
-- [justificacion_entrada_datos_tslib.txt](docs/justificacion_entrada_datos_tslib.txt) — Entrada de datos, limpieza, transformación e imputación; inicio exacto del flujo en código (texto plano)
-- [inventario_y_plan_capacidades_tslib.txt](docs/inventario_y_plan_capacidades_tslib.txt) — Inventario de modelos, validación, Spark, fallos, paralelismo y plan de benchmarks (texto plano)
-- [Mathematical Foundations](docs/mathematical_foundations.md) - Fundamentos matemáticos generales
-- [IMPLEMENTATION_SUMMARY.md](docs/IMPLEMENTATION_SUMMARY.md) - Resumen de implementación
-- [JUSTIFICACION_TECNICA.txt](JUSTIFICACION_TECNICA.txt) - Justificación académica del diseño OOP
+- **API y uso**: docstrings en `tslib/`, ejemplos en `examples/`, tests en `tests/`
+- **Justificación académica**: [JUSTIFICACION_TECNICA.txt](JUSTIFICACION_TECNICA.txt) (si aplica al diseño OOP)
 
 ### API Reference Completa
 
