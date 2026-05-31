@@ -18,8 +18,18 @@ def render_results_ui() -> ui.Tag:
             ),
             # Metrics
             ui.div(
-                ui.tags.h5("Métricas de evaluación"),
+                ui.tags.h5("Métricas de evaluación (tradicional vs paralelo):"),
                 ui.output_ui("metrics_cards"),
+                class_="mb-4"
+            ),
+            ui.div(
+                ui.tags.h5("Complejidad del modelo (secuencial vs paralelo):"),
+                ui.tags.p(
+                    "Criterios de información y orden entre el workflow TSLib secuencial "
+                    "(ventanas, driver) y el paralelo Spark.",
+                    class_="text-muted small mb-1",
+                ),
+                ui.output_ui("complexity_metrics_cards"),
                 class_="mb-4"
             ),
             ui.div(
@@ -33,11 +43,7 @@ def render_results_ui() -> ui.Tag:
             ),
             ui.div(
                 ui.tags.h5("Tiempos de ejecución"),
-                ui.tags.p(
-                    "ARIMA: secuencial vs paralelo Spark; "
-                    "otros modelos: lineal vs paralelo.",
-                    class_="text-muted small mb-1",
-                ),
+                ui.output_ui("execution_timing_subtitle"),
                 output_widget("execution_timing_plot", height="380px"),
                 class_="mb-4"
             ),

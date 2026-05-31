@@ -249,14 +249,19 @@ class PmdarimaFittedARIMA:
         return _pmdarima_residuals(self._model)
 
 
-class TSLibSequentialARIMAFitted:
+class TSLibSequentialWorkflowFitted:
     """
-    Thin wrapper around ``SequentialARIMAWorkflow`` for the Shiny app (same API as pmdarima wrapper).
+    Thin wrapper around a sequential TSLib workflow (same API surface for forecasts/metrics).
     """
 
-    def __init__(self, workflow: Any):
+    def __init__(self, workflow: Any, model_type: str = "ARIMA"):
         self._workflow = workflow
-        self.order = tuple(int(x) for x in workflow.order_)
+        self.model_type = str(model_type).upper()
+        raw_order = getattr(workflow, "order_", None)
+        if raw_order is not None:
+            self.order = tuple(int(x) for x in raw_order)
+        else:
+            self.order = None
         self.backend_ = "tslib_sequential"
         self.linear_timing_: Dict[str, float] = {}
         self.search_bounds: Dict[str, Any] = dict(
@@ -288,6 +293,10 @@ class TSLibSequentialARIMAFitted:
         return np.asarray(fm.get_residuals(), dtype=float).ravel()
 
 
+# Backward-compatible alias
+TSLibSequentialARIMAFitted = TSLibSequentialWorkflowFitted
+
+
 def _require_complete_numeric_series(data: np.ndarray) -> np.ndarray:
     """
     Require a finite numeric series with no NaN (no imputation in this app).
@@ -313,6 +322,14 @@ SPARK_AVAILABLE = False
 ParallelARIMAWorkflow = None
 SequentialARIMAWorkflow = None
 SEQUENTIAL_ARIMA_AVAILABLE = False
+SequentialARWorkflow = None
+SEQUENTIAL_AR_AVAILABLE = False
+SequentialMAWorkflow = None
+SEQUENTIAL_MA_AVAILABLE = False
+SequentialARMAWorkflow = None
+SEQUENTIAL_ARMA_AVAILABLE = False
+SequentialSARIMAWorkflow = None
+SEQUENTIAL_SARIMA_AVAILABLE = False
 ParallelSARIMAWorkflow = None
 ParallelARWorkflow = None
 ParallelMAWorkflow = None
@@ -326,6 +343,38 @@ try:
 except ImportError:
     SequentialARIMAWorkflow = None
     SEQUENTIAL_ARIMA_AVAILABLE = False
+
+try:
+    from tslib.spark.parallel_ar_workflow import SequentialARWorkflow
+
+    SEQUENTIAL_AR_AVAILABLE = SequentialARWorkflow is not None
+except ImportError:
+    SequentialARWorkflow = None
+    SEQUENTIAL_AR_AVAILABLE = False
+
+try:
+    from tslib.spark.parallel_ma_workflow import SequentialMAWorkflow
+
+    SEQUENTIAL_MA_AVAILABLE = SequentialMAWorkflow is not None
+except ImportError:
+    SequentialMAWorkflow = None
+    SEQUENTIAL_MA_AVAILABLE = False
+
+try:
+    from tslib.spark.parallel_arma_workflow import SequentialARMAWorkflow
+
+    SEQUENTIAL_ARMA_AVAILABLE = SequentialARMAWorkflow is not None
+except ImportError:
+    SequentialARMAWorkflow = None
+    SEQUENTIAL_ARMA_AVAILABLE = False
+
+try:
+    from tslib.spark.parallel_sarima_workflow import SequentialSARIMAWorkflow
+
+    SEQUENTIAL_SARIMA_AVAILABLE = SequentialSARIMAWorkflow is not None
+except ImportError:
+    SequentialSARIMAWorkflow = None
+    SEQUENTIAL_SARIMA_AVAILABLE = False
 
 try:
     from tslib.spark import (
@@ -536,6 +585,29 @@ class TSLibService:
         )
         out.linear_timing_ = linear_timing
         return out
+
+    def fit_traditional_arima(
+        self,
+        data: np.ndarray,
+        *,
+        auto_select: bool,
+        order: Optional[Tuple[int, int, int]] = None,
+        parallel_workflow: Optional[Any] = None,
+    ) -> Union[PmdarimaFittedARIMA, StatsmodelsFittedARIMA]:
+        """
+        Traditional ARIMA reference route — independent of Spark / sequential TSLib.
+
+        Used only for results (``fitted_model``, forecasts, error metrics vs parallel).
+        Auto-select: pmdarima ``auto_arima``; ``parallel_workflow`` is passed only to
+        reuse search caps (max_p/max_q/max_d) and log-transformed ``working_data_``, never
+        to force the Spark order. Manual: statsmodels MLE on the raw series with the
+        user order.
+        """
+        y = np.asarray(data, dtype=float)
+        if auto_select or order is None or len(order) != 3:
+            return self.fit_pmdarima_auto_arima_linear(y, parallel_workflow=parallel_workflow)
+        manual = (int(order[0]), int(order[1]), int(order[2]))
+        return self.fit_statsmodels_arima(y, manual)
 
     def fit_statsmodels_ar_aligned_to_parallel_ar_workflow(
         self, workflow: Any
@@ -839,6 +911,64 @@ class TSLibService:
 
         return self._fit_parallel_workflow_pipeline(_fit, steps)
 
+    def fit_sequential_model(
+        self,
+        model_type: str,
+        data: np.ndarray,
+        verbose: bool = False,
+        grid_mode: str = "acf_pacf",
+        fixed_order: Optional[Tuple[int, ...]] = None,
+        seasonal_period: int = 12,
+        manual_max_p: Optional[int] = None,
+        manual_max_q: Optional[int] = None,
+    ) -> TSLibSequentialWorkflowFitted:
+        """
+        Fit AR/MA/ARMA/ARIMA/SARIMA via sequential TSLib workflow (same methodology, no Spark).
+        """
+        mt = str(model_type).upper()
+        data_clean = _require_complete_numeric_series(data)
+        wf_kw: Dict[str, Any] = {"verbose": verbose, "grid_mode": grid_mode}
+        if fixed_order is not None:
+            wf_kw["fixed_order"] = tuple(int(x) for x in fixed_order)
+        if grid_mode == "manual":
+            if manual_max_p is not None:
+                wf_kw["manual_max_p"] = manual_max_p
+            if manual_max_q is not None:
+                wf_kw["manual_max_q"] = manual_max_q
+
+        if mt == "ARIMA":
+            if not SEQUENTIAL_ARIMA_AVAILABLE or SequentialARIMAWorkflow is None:
+                raise RuntimeError(
+                    "Ruta secuencial ARIMA no disponible: SequentialARIMAWorkflow."
+                )
+            workflow = SequentialARIMAWorkflow(**wf_kw)
+        elif mt == "AR":
+            if not SEQUENTIAL_AR_AVAILABLE or SequentialARWorkflow is None:
+                raise RuntimeError("Ruta secuencial AR no disponible: SequentialARWorkflow.")
+            workflow = SequentialARWorkflow(**wf_kw)
+        elif mt == "MA":
+            if not SEQUENTIAL_MA_AVAILABLE or SequentialMAWorkflow is None:
+                raise RuntimeError("Ruta secuencial MA no disponible: SequentialMAWorkflow.")
+            workflow = SequentialMAWorkflow(**wf_kw)
+        elif mt == "ARMA":
+            if not SEQUENTIAL_ARMA_AVAILABLE or SequentialARMAWorkflow is None:
+                raise RuntimeError("Ruta secuencial ARMA no disponible: SequentialARMAWorkflow.")
+            workflow = SequentialARMAWorkflow(**wf_kw)
+        elif mt == "SARIMA":
+            if not SEQUENTIAL_SARIMA_AVAILABLE or SequentialSARIMAWorkflow is None:
+                raise RuntimeError(
+                    "Ruta secuencial SARIMA no disponible: SequentialSARIMAWorkflow."
+                )
+            wf_kw["seasonal_period"] = int(seasonal_period)
+            workflow = SequentialSARIMAWorkflow(**wf_kw)
+        else:
+            raise ValueError(f"Modelo secuencial no soportado: {model_type}")
+
+        workflow.fit(data_clean)
+        wrapped = TSLibSequentialWorkflowFitted(workflow, model_type=mt)
+        wrapped.linear_timing_ = dict(getattr(workflow, "spark_timing_", None) or {})
+        return wrapped
+
     def fit_sequential_arima(
         self,
         data: np.ndarray,
@@ -846,31 +976,29 @@ class TSLibService:
         grid_mode: str = "acf_pacf",
         manual_max_p: Optional[int] = None,
         manual_max_q: Optional[int] = None,
-    ) -> TSLibSequentialARIMAFitted:
+        fixed_order: Optional[Tuple[int, ...]] = None,
+    ) -> TSLibSequentialWorkflowFitted:
         """
-        Fit ARIMA via ``SequentialARIMAWorkflow`` (same 11-step TSLib methodology, no Spark).
+        Sequential TSLib ARIMA (11 steps, sliding windows, driver only).
+
+        Complexity / timing comparison vs Spark only — not used for ``fitted_model``.
         """
-        if not SEQUENTIAL_ARIMA_AVAILABLE or SequentialARIMAWorkflow is None:
-            raise RuntimeError(
-                "Ruta lineal secuencial no disponible: no se pudo importar SequentialARIMAWorkflow."
-            )
-        data_clean = _require_complete_numeric_series(data)
-        wf_kw: Dict[str, Any] = {"verbose": verbose, "grid_mode": grid_mode}
-        if grid_mode == "manual":
-            wf_kw["manual_max_p"] = manual_max_p
-            wf_kw["manual_max_q"] = manual_max_q
-        workflow = SequentialARIMAWorkflow(**wf_kw)
-        workflow.fit(data_clean)
-        wrapped = TSLibSequentialARIMAFitted(workflow)
-        wrapped.linear_timing_ = dict(getattr(workflow, "spark_timing_", None) or {})
-        return wrapped
+        return self.fit_sequential_model(
+            model_type="ARIMA",
+            data=data,
+            verbose=verbose,
+            grid_mode=grid_mode,
+            manual_max_p=manual_max_p,
+            manual_max_q=manual_max_q,
+            fixed_order=fixed_order,
+        )
 
     def fit_sequential_arima_pipeline(
         self,
         data: np.ndarray,
         steps: int = 10,
         grid_mode: str = "acf_pacf",
-    ) -> Tuple[TSLibSequentialARIMAFitted, Dict[str, Any], Dict[str, float]]:
+    ) -> Tuple[TSLibSequentialWorkflowFitted, Dict[str, Any], Dict[str, float]]:
         """Sequential TSLib fit + forecast with wall-clock breakdown (terminal logs)."""
         from tslib.utils.timing_tracker import TimingTracker
 
@@ -1989,6 +2117,28 @@ class TSLibService:
             logger.exception("Error computing residual metrics: %s", e)
             return {}
 
+    def _aggregate_backtest_metrics_from_df(self, val: Dict[str, Any]) -> Dict[str, Optional[float]]:
+        """Mean MAE/RMSE/MAPE from step7_8 ``results_df`` (AR/MA/ARMA workflows)."""
+        import pandas as pd
+
+        rdf = val.get("results_df")
+        if rdf is None or not isinstance(rdf, pd.DataFrame) or rdf.empty:
+            return {}
+        if "success" in rdf.columns:
+            ok = rdf.loc[rdf["success"] == True]  # noqa: E712
+        else:
+            ok = rdf
+        if ok.empty:
+            return {}
+        out: Dict[str, Optional[float]] = {}
+        for col in ("mae", "rmse", "mape"):
+            if col not in ok.columns:
+                continue
+            v = ok[col].mean()
+            if v is not None and np.isfinite(v):
+                out[col] = float(v)
+        return out
+
     def get_parallel_backtest_metrics(self, workflow: Any) -> Dict[str, Optional[float]]:
         """Average MAE / RMSE / MAPE from workflow step 7-8 backtest."""
         try:
@@ -2001,7 +2151,9 @@ class TSLibService:
                 if v is not None and np.isfinite(v):
                     short = key.replace("avg_", "")
                     out[short] = float(v)
-            return out
+            if out:
+                return out
+            return self._aggregate_backtest_metrics_from_df(val)
         except Exception as e:
             logger.exception("Error extracting backtest metrics: %s", e)
             return {}

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import time
 import warnings
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -75,16 +75,24 @@ class ParallelARWorkflow:
         full_sample_reconcile: bool = True,
         full_sample_reconcile_top_k: int = 12,
         fixed_order: Optional[Tuple[int, ...]] = None,
+        execution_mode: Literal["spark", "sequential"] = "spark",
     ):
-        if not check_spark_availability():
-            from .ensure import DISTRIBUTED_REQUIRES_SPARK
-
-            raise ImportError(DISTRIBUTED_REQUIRES_SPARK)
-
+        if execution_mode not in ("spark", "sequential"):
+            raise ValueError("execution_mode must be 'spark' or 'sequential'")
+        self._execution_mode = execution_mode
         self.verbose = verbose
         self.fitted_ = False
 
-        if spark_session is None:
+        if execution_mode == "spark":
+            if not check_spark_availability():
+                from .ensure import DISTRIBUTED_REQUIRES_SPARK
+
+                raise ImportError(DISTRIBUTED_REQUIRES_SPARK)
+        else:
+            self.spark = None
+            self._owns_spark = False
+
+        if execution_mode == "spark" and spark_session is None:
             cfg = dict(spark_config if spark_config is not None else get_optimized_spark_config(1000))
             cfg["spark.sql.execution.arrow.pyspark.enabled"] = "false"
             self.spark = ensure_spark_session(
@@ -95,7 +103,7 @@ class ParallelARWorkflow:
                 register_global=True,
             )
             self._owns_spark = True
-        else:
+        elif execution_mode == "spark":
             self.spark = ensure_spark_session(
                 spark_session=spark_session,
                 spark_config=None,
@@ -340,6 +348,82 @@ class ParallelARWorkflow:
             )
         return windows
 
+    def _fit_ar_window_row(self, wd: np.ndarray, p: int, wid: int) -> Dict[str, Any]:
+        """Single AR(p) fit on one sliding window (driver helper)."""
+        p = int(p)
+        try:
+            min_obs = max(p + 10, 30)
+            if len(wd) < min_obs:
+                raise ValueError(f"short window {len(wd)}")
+            model = ARProcess(order=p, trend="c", n_jobs=1)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                model.fit(wd)
+            fp = model._fitted_params
+            ll = float(fp["log_likelihood"])
+            n_obs = len(wd)
+            aicc = InformationCriteria.aicc(ll, p + 1, n_obs)
+            phi = [float(fp["parameters"].get(f"phi_{i+1}", 0.0)) for i in range(p)]
+            c = float(model.constant if hasattr(model, "constant") else 0.0)
+            sig2 = float(fp["parameters"].get("sigma2", 0.0))
+            return {
+                "window_id": wid,
+                "p": p,
+                "success": True,
+                "aicc": float(aicc),
+                "aic": float(fp["aic"]),
+                "bic": float(fp["bic"]),
+                "log_likelihood": ll,
+                "phi": phi,
+                "c": c,
+                "sigma2": sig2,
+                "error": "",
+            }
+        except Exception as e:
+            return {
+                "window_id": wid,
+                "p": p,
+                "success": False,
+                "aicc": np.inf,
+                "aic": np.inf,
+                "bic": np.inf,
+                "log_likelihood": np.nan,
+                "phi": [],
+                "c": 0.0,
+                "sigma2": 0.0,
+                "error": str(e)[:200],
+            }
+
+    def _fit_sliding_sequential(self, windows: List[Dict[str, Any]], p_list: List[int]) -> pd.DataFrame:
+        if self.verbose:
+            print("\n" + "=" * 70)
+            print("STEP 5: Sequential AR sliding fit (driver)")
+            print("=" * 70)
+        rows: List[Dict[str, Any]] = []
+        t0 = time.perf_counter()
+        for w in windows:
+            wid = int(w["window_id"])
+            wd = np.asarray(w["data"], dtype=float)
+            for p in p_list:
+                rows.append(self._fit_ar_window_row(wd, int(p), wid))
+        elapsed = float(time.perf_counter() - t0)
+        self.spark_timing_["sequential_sliding_fit_s"] = elapsed
+        out = pd.DataFrame(rows)
+        if self.verbose:
+            print(f"  ⏱️  Sequential sliding fit: {elapsed:.2f}s")
+        self.results_["step4_5_sliding_fitting"] = {
+            "results_df": out,
+            "num_windows": len(windows),
+            "p_list": p_list,
+            "execution": "sequential",
+        }
+        return out
+
+    def _fit_sliding(self, windows: List[Dict[str, Any]], p_list: List[int]) -> pd.DataFrame:
+        if self._execution_mode == "sequential":
+            return self._fit_sliding_sequential(windows, p_list)
+        return self._fit_sliding_spark(windows, p_list)
+
     def _fit_sliding_spark(self, windows: List[Dict[str, Any]], p_list: List[int]) -> pd.DataFrame:
         import time as _time
 
@@ -578,6 +662,52 @@ class ParallelARWorkflow:
         if not windows:
             return pd.DataFrame()
 
+        if self._execution_mode == "sequential":
+            rows_out: List[Dict[str, Any]] = []
+            t0 = time.perf_counter()
+            pp = int(p)
+            for w in windows:
+                wid = int(w["window_id"])
+                train_data = np.asarray(w["train_data"], dtype=float)
+                test_data = np.asarray(w["test_data"], dtype=float)
+                try:
+                    model = ARProcess(order=pp, trend="c", n_jobs=1)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        model.fit(train_data)
+                    pred = model.predict(steps=len(test_data))
+                    rows_out.append(
+                        {
+                            "window_id": wid,
+                            "p": pp,
+                            "success": True,
+                            "mae": float(ForecastMetrics.mae(test_data, pred)),
+                            "rmse": float(ForecastMetrics.rmse(test_data, pred)),
+                            "mape": float(ForecastMetrics.mape(test_data, pred)),
+                            "error": "",
+                        }
+                    )
+                except Exception as e:
+                    rows_out.append(
+                        {
+                            "window_id": wid,
+                            "p": pp,
+                            "success": False,
+                            "mae": np.nan,
+                            "rmse": np.nan,
+                            "mape": np.nan,
+                            "error": str(e)[:500],
+                        }
+                    )
+            self.spark_timing_["sequential_backtest_s"] = float(time.perf_counter() - t0)
+            results_df = pd.DataFrame(rows_out)
+            self.results_["step7_8_validation"] = {
+                "results_df": results_df,
+                "num_windows": len(windows),
+                "execution": "sequential",
+            }
+            return results_df
+
         tasks_list = []
         for w in windows:
             tasks_list.append(
@@ -688,6 +818,66 @@ class ParallelARWorkflow:
 
     def _diagnose(self, windows: List[Dict[str, Any]], p: int) -> pd.DataFrame:
         sig_level = float(self._config["significance_level"])
+        if self._execution_mode == "sequential":
+            rows_out: List[Dict[str, Any]] = []
+            t0 = time.perf_counter()
+            pp = int(p)
+            for w in windows:
+                wid = int(w["window_id"])
+                train_data = np.asarray(w["train_data"], dtype=float)
+                try:
+                    model = ARProcess(order=pp, trend="c", n_jobs=1)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        model.fit(train_data)
+                    residuals = model.get_residuals()
+                    fitted_values = model.get_fitted_values()
+                    ra = self._residual_analyzer.analyze(residuals, fitted_values)
+                    acf_test = ra["autocorrelation_tests"]
+                    lb = ra["ljung_box_test"]
+                    lb_pass = float(lb["p_value"]) > sig_level
+                    acf_autocorrs = acf_test["autocorrelations"]
+                    n = len(residuals)
+                    conf_bound = 1.96 / np.sqrt(max(n, 1))
+                    sig_peaks = sum(1 for ac in acf_autocorrs if abs(ac) > conf_bound)
+                    acf_ok = sig_peaks <= 2
+                    rows_out.append(
+                        {
+                            "window_id": wid,
+                            "p": pp,
+                            "ljung_box_statistic": float(lb["statistic"]),
+                            "ljung_box_p_value": float(lb["p_value"]),
+                            "ljung_box_pass": bool(lb_pass),
+                            "acf_significant_peaks": int(sig_peaks),
+                            "acf_pass": bool(acf_ok),
+                            "overall_pass": bool(lb_pass and acf_ok),
+                            "success": True,
+                            "error": "",
+                        }
+                    )
+                except Exception as e:
+                    rows_out.append(
+                        {
+                            "window_id": wid,
+                            "p": pp,
+                            "ljung_box_statistic": np.nan,
+                            "ljung_box_p_value": np.nan,
+                            "ljung_box_pass": False,
+                            "acf_significant_peaks": -1,
+                            "acf_pass": False,
+                            "overall_pass": False,
+                            "success": False,
+                            "error": str(e)[:500],
+                        }
+                    )
+            self.spark_timing_["sequential_diagnostics_s"] = float(time.perf_counter() - t0)
+            diagnostics_df = pd.DataFrame(rows_out)
+            self.results_["step9_diagnostics"] = {
+                "diagnostics_df": diagnostics_df,
+                "execution": "sequential",
+            }
+            return diagnostics_df
+
         tasks_list = [
             {
                 "window_id": int(w["window_id"]),
@@ -855,12 +1045,13 @@ class ParallelARWorkflow:
         n = len(data)
         self.spark_timing_ = {}
 
-        tw = time.perf_counter()
-        try:
-            self.spark.range(1).count()
-        except Exception:
-            pass
-        self.spark_timing_["executor_warmup_s"] = float(time.perf_counter() - tw)
+        if self._execution_mode == "spark":
+            tw = time.perf_counter()
+            try:
+                self.spark.range(1).count()
+            except Exception:
+                pass
+            self.spark_timing_["executor_warmup_s"] = float(time.perf_counter() - tw)
 
         d_prep, log_needed, transformer = self._determine_differencing_order(data)
         self.differencing_order_ = int(d_prep)
@@ -896,7 +1087,7 @@ class ParallelARWorkflow:
             sliding_windows = self._create_sliding_windows(
                 working_data, cfg["num_sliding_windows"], cfg["overlap_sliding"]
             )
-            slide_df = self._fit_sliding_spark(sliding_windows, p_list)
+            slide_df = self._fit_sliding(sliding_windows, p_list)
             best_p, conf = self._select_global_p(slide_df)
             if self._full_sample_reconcile:
                 best_p, conf = self._reconcile_full_sample(working_data, best_p, conf)
@@ -960,3 +1151,12 @@ class ParallelARWorkflow:
                 self.spark.stop()
         except Exception:
             pass
+
+
+class SequentialARWorkflow(ParallelARWorkflow):
+    """Same parallel AR methodology on the driver (no Spark)."""
+
+    def __init__(self, **kwargs: Any):
+        kwargs.setdefault("execution_mode", "sequential")
+        kwargs.pop("spark_session", None)
+        super().__init__(spark_session=None, **kwargs)

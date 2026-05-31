@@ -41,21 +41,53 @@ To check whether PySpark is ready:
 from .utils import check_spark_availability
 from .ensure import DISTRIBUTED_REQUIRES_SPARK, ensure_spark_session
 
-# Driver-only 11-step workflow (no Spark session required)
+# Driver-only workflows (no Spark session required)
 try:
     from .parallel_arima_workflow import SequentialARIMAWorkflow
 except ImportError:
     SequentialARIMAWorkflow = None  # type: ignore[misc, assignment]
+
+try:
+    from .parallel_ar_workflow import SequentialARWorkflow
+except ImportError:
+    SequentialARWorkflow = None  # type: ignore[misc, assignment]
+
+try:
+    from .parallel_ma_workflow import SequentialMAWorkflow
+except ImportError:
+    SequentialMAWorkflow = None  # type: ignore[misc, assignment]
+
+try:
+    from .parallel_arma_workflow import SequentialARMAWorkflow
+except ImportError:
+    SequentialARMAWorkflow = None  # type: ignore[misc, assignment]
+
+try:
+    from .parallel_sarima_workflow import SequentialSARIMAWorkflow
+except ImportError:
+    SequentialSARIMAWorkflow = None  # type: ignore[misc, assignment]
+
+_SEQUENTIAL_EXPORTS = [
+    name
+    for name, sym in (
+        ("SequentialARIMAWorkflow", SequentialARIMAWorkflow),
+        ("SequentialARWorkflow", SequentialARWorkflow),
+        ("SequentialMAWorkflow", SequentialMAWorkflow),
+        ("SequentialARMAWorkflow", SequentialARMAWorkflow),
+        ("SequentialSARIMAWorkflow", SequentialSARIMAWorkflow),
+    )
+    if sym is not None
+]
 
 # Guard everything behind a runtime availability check so the rest of TSLib
 # remains importable without PySpark installed.
 if check_spark_availability():
     from .parallel_arima import fit_predict_arima_udf, ParallelARIMAProcessor
     from .parallel_arima_workflow import ParallelARIMAWorkflow
-    from .parallel_sarima_workflow import ParallelSARIMAWorkflow
-    from .parallel_ar_workflow import ParallelARWorkflow
-    from .parallel_ma_workflow import ParallelMAWorkflow
-    from .parallel_arma_workflow import ParallelARMAWorkflow
+    from .parallel_sarima_workflow import ParallelSARIMAWorkflow, SequentialSARIMAWorkflow
+    from .parallel_ar_workflow import ParallelARWorkflow, SequentialARWorkflow
+    from .parallel_ma_workflow import ParallelMAWorkflow, SequentialMAWorkflow
+    from .parallel_arma_workflow import ParallelARMAWorkflow, SequentialARMAWorkflow
     from .parallel_processor import GenericParallelProcessor
     from .acf_pacf import SparkACFCalculator, SparkPACFCalculator, SparkACFPACFAnalyzer
     from .optimization import SparkMLEOptimizer
@@ -79,6 +111,10 @@ if check_spark_availability():
         "ParallelARIMAProcessor",
         "ParallelARIMAWorkflow",
         "SequentialARIMAWorkflow",
+        "SequentialARWorkflow",
+        "SequentialMAWorkflow",
+        "SequentialARMAWorkflow",
+        "SequentialSARIMAWorkflow",
         "ParallelSARIMAWorkflow",
         "ParallelARWorkflow",
         "ParallelMAWorkflow",
@@ -92,5 +128,4 @@ else:
         "ensure_spark_session",
         "DISTRIBUTED_REQUIRES_SPARK",
     ]
-    if SequentialARIMAWorkflow is not None:
-        __all__.append("SequentialARIMAWorkflow")
+    __all__.extend(_SEQUENTIAL_EXPORTS)
