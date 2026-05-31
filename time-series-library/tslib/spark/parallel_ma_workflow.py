@@ -27,6 +27,7 @@ from ..preprocessing.transformations import LogTransformer
 from ..utils.checks import check_spark_availability
 from .core import get_optimized_spark_config
 from .ensure import ensure_spark_session
+from .forecast_scaling import scale_working_forecast_to_original
 
 try:
     from pyspark.sql.types import (
@@ -1126,6 +1127,14 @@ class ParallelMAWorkflow:
         self.results_["spark_timing"] = dict(self.spark_timing_)
         return self
 
+    def _forecast_to_original_scale(self, pred: np.ndarray) -> np.ndarray:
+        return scale_working_forecast_to_original(
+            pred,
+            data_=self.data_,
+            differencing_order=int(getattr(self, "differencing_order_", 0) or 0),
+            log_transformer=getattr(self, "_log_transformer", None),
+        )
+
     def predict(
         self,
         steps: int = 1,
@@ -1138,17 +1147,14 @@ class ParallelMAWorkflow:
             raise ValueError("Steps must be positive")
         if return_conf_int:
             pred, ci = self._final_model.predict(steps=steps, return_conf_int=True)
-            if self._log_transformer is not None:
-                pred = self._log_transformer.inverse_transform(pred)
-                ci = (
-                    self._log_transformer.inverse_transform(ci[0]),
-                    self._log_transformer.inverse_transform(ci[1]),
-                )
+            pred = self._forecast_to_original_scale(pred)
+            ci = (
+                self._forecast_to_original_scale(ci[0]),
+                self._forecast_to_original_scale(ci[1]),
+            )
             return pred, ci
         pred = self._final_model.predict(steps=steps, return_conf_int=False)
-        if self._log_transformer is not None:
-            pred = self._log_transformer.inverse_transform(pred)
-        return pred
+        return self._forecast_to_original_scale(pred)
 
     def __del__(self):
         try:

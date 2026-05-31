@@ -20,9 +20,6 @@ Se ha integrado exitosamente la librería TSLib en la aplicación Shiny siguiend
 - **`INTEGRATION_README.md`**: Guía completa de uso
 - **`IMPLEMENTATION_SUMMARY.md`**: Este archivo
 
-### 3. Testing
-- **`test_tslib_integration.py`**: Script de pruebas de integración
-
 ## 📝 Archivos Modificados
 
 ### 1. Configuración
@@ -193,20 +190,8 @@ app_state = {
 
 ## 🧪 Testing
 
-El script `test_tslib_integration.py` valida:
-- ✅ Inicialización del servicio
-- ✅ Detección de columnas numéricas
-- ✅ Detección de columna de fecha
-- ✅ Validación de datos
-- ✅ Análisis exploratorio
-- ✅ Ajuste de modelo AR
-- ✅ Ajuste de modelo ARIMA
-- ✅ Generación de pronósticos
-- ✅ Extracción de métricas
-- ✅ Extracción de residuos
-- ✅ Cálculo de estadísticas
-
-Resultado: **TODOS LOS TESTS PASAN** ✅
+Pruebas automatizadas de TSLib: `time-series-library/tests/` (`pytest` desde ese directorio).
+La app Shiny se valida ejecutando el flujo completo en la UI (carga → modelo → resultados).
 
 ## 📊 Métricas de Implementación
 

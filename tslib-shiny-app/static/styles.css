@@ -773,7 +773,7 @@ input[type="number"].shiny-bound-input:focus {
   line-height: 1.2;
 }
 
-/* Lineal vs paralelo legend (results metrics) */
+/* Secuencial vs paralelo legend (results metrics) */
 .metrics-palette-key {
   display: flex;
   flex-wrap: wrap;

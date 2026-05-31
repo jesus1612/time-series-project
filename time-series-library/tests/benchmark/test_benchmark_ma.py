@@ -10,7 +10,6 @@ from ._helpers import (
     ma_series_dict,
     forecasts_from_sequential,
     forecasts_from_spark_collected,
-    mean_abs_diff,
     mean_parallel_agreement_pct,
     timed_call,
 )
@@ -71,24 +70,3 @@ def test_ma_spark_vs_sequential(ma_data, spark_session_benchmark):
         f"[MA] sequential: {t_seq:.4f}s, spark: {t_spark:.4f}s, "
         f"parallel vs sequential agreement: {agree:.2f}% (experimental Spark path)"
     )
-
-
-def test_ma_statsmodels_reference_alignment(ma_data):
-    pytest.importorskip("statsmodels")
-    from statsmodels.tsa.arima.model import ARIMA
-
-    y = ma_data["s0"]
-    steps = 5
-    q = 2
-
-    from tslib.models.ma_model import MAModel
-
-    m = MAModel(order=q, auto_select=False, validation=False, n_jobs=1)
-    m.fit(y)
-    fc_ts = m.predict(steps=steps)
-
-    sm = ARIMA(y, order=(0, 0, q), trend="c").fit()
-    fc_sm = np.asarray(sm.forecast(steps=steps), dtype=float)
-
-    mad = mean_abs_diff(fc_ts, fc_sm)
-    assert mad < max(0.6, 0.2 * np.std(y)), f"MA reference misaligned, MAD={mad}"

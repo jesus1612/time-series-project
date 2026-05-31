@@ -56,7 +56,7 @@ def create_dual_route_metric_card(
     lineal_value: str,
     paralelo_value: str,
 ) -> ui.Tag:
-    """Metric card with lineal (green) and paralelo (pink) values stacked; use with metrics-palette-key legend."""
+    """Metric card with secuencial (green) and paralelo (pink) values stacked; use with metrics-palette-key legend."""
 
     return ui.div(
         ui.div(

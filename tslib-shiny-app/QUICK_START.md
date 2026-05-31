@@ -22,12 +22,6 @@ python app.py
 
 Abrir navegador en: **http://localhost:8000**
 
-## Probar Integración
-
-```bash
-python test_tslib_integration.py
-```
-
 ## Flujo (4 pasos)
 
 1. **📁 Carga** – Subir CSV/Excel, elegir columna de valores (y opcional fecha), validar datos → Siguiente
@@ -99,9 +93,8 @@ pip install pyspark
 
 Para problemas o preguntas:
 1. Revisar `INTEGRATION_README.md`
-2. Ejecutar `test_tslib_integration.py`
-3. Verificar logs en terminal
-4. Consultar documentación de TSLib
+2. Verificar logs en terminal
+3. Consultar documentación de TSLib
 
 ---
 

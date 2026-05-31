@@ -10,7 +10,7 @@ from typing import Any, Iterator, Optional, Set
 
 from shiny import reactive
 
-_ENGINE_LOGGER_NAMES = ("tslib.spark", "tslib.arima.timing")
+_ENGINE_LOGGER_NAMES = ("tslib.spark", "tslib.timing")
 
 _JVM_STDERR_NOISE = (
     "Using incubator modules",
@@ -23,24 +23,30 @@ _JVM_STDERR_NOISE = (
     "Using Spark's default log4j",
 )
 
-_SKIP_TIMING_ROUTES = frozenset(
-    {
-        "arima_completo_app",
-        "paralelo_workflow_detalle",
-        "secuencial_workflow_detalle",
-        "paralelo_forecast",
-        "lineal_auto_arima",
-    }
-)
+_SKIP_TIMING_ROUTES = frozenset({"app"})
 
 _ROUTE_LABELS = {
+    "paralelo": "Paralelo",
+    "secuencial": "Secuencial",
+    "app": "Análisis",
     "paralelo_workflow": "Paralelo",
     "secuencial_workflow": "Secuencial",
-    "paralelo_pipeline": "Pipeline paralelo",
-    "secuencial_pipeline": "Pipeline secuencial",
+    "paralelo_pipeline": "Paralelo",
+    "secuencial_pipeline": "Secuencial",
 }
 
 _STEP_LABELS = {
+    "warmup": "Calentamiento",
+    "ajuste": "Ajuste",
+    "pronóstico": "Pronóstico",
+    "pipeline": "Pipeline",
+    "selección": "Selección de orden",
+    "backtest": "Backtest",
+    "diagnóstico": "Diagnóstico residuos",
+    "MLE final": "Ajuste final MLE",
+    "sliding Spark": "Ventanas Spark",
+    "sliding seq": "Ventanas secuenciales",
+    "reconcile": "Reconciliación",
     "step01_executor_warmup": "Calentamiento Spark",
     "step02_differencing_adf_kpss": "Estacionariedad",
     "step03_working_series": "Serie de trabajo",
@@ -51,13 +57,13 @@ _STEP_LABELS = {
     "step11_residual_diagnostics": "Diagnóstico residuos",
     "step13_final_mle_full_sample": "Ajuste final MLE",
     "step14_predict": "Pronóstico",
-    "paralelo_workflow_fit": "Ajuste workflow",
-    "paralelo_workflow_forecast": "Pronóstico workflow",
-    "secuencial_workflow_fit": "Ajuste secuencial",
-    "secuencial_workflow_forecast": "Pronóstico secuencial",
-    "tradicional_fit": "Ajuste tradicional",
-    "tradicional_forecast": "Pronóstico tradicional",
-    "paralelo_pipeline": "Pipeline paralelo",
+    "paralelo_workflow_fit": "Ajuste",
+    "paralelo_workflow_forecast": "Pronóstico",
+    "secuencial_workflow_fit": "Ajuste workflow TSLib",
+    "secuencial_workflow_forecast": "Pronóstico workflow TSLib",
+    "secuencial_fit": "Ajuste secuencial",
+    "secuencial_forecast": "Pronóstico secuencial",
+    "paralelo_pipeline": "Pipeline",
 }
 
 
@@ -223,6 +229,8 @@ def format_engine_log_for_ui(raw: str) -> Optional[str]:
         return None
     if msg.startswith("[SPARK-INIT]"):
         return _format_spark_init(msg[len("[SPARK-INIT]") :].strip())
+    if msg.startswith("[TIMING]"):
+        return _format_timing(msg[len("[TIMING]") :].strip())
     if msg.startswith("[ARIMA-TIMING]"):
         return _format_timing(msg[len("[ARIMA-TIMING]") :].strip())
     return None

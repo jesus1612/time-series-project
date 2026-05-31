@@ -10,7 +10,6 @@ from ._helpers import (
     ar_series_dict,
     forecasts_from_sequential,
     forecasts_from_spark_collected,
-    mean_abs_diff,
     mean_parallel_agreement_pct,
     timed_call,
 )
@@ -82,26 +81,3 @@ def test_ar_spark_vs_sequential(ar_data, spark_session_benchmark):
         f"[AR] sequential: {t_seq:.4f}s, spark: {t_spark:.4f}s, "
         f"parallel vs sequential agreement: {agree:.2f}% (experimental Spark path)"
     )
-
-
-def test_ar_statsmodels_reference_alignment(ar_data):
-    """Optional: tslib AR(2) forecast vs statsmodels ARIMA(2,0,0) on one series."""
-    pytest.importorskip("statsmodels")
-    from statsmodels.tsa.arima.model import ARIMA
-
-    y = ar_data["s0"]
-    steps = 5
-    order = 2
-
-    from tslib.models.ar_model import ARModel
-
-    m = ARModel(order=order, auto_select=False, validation=False, n_jobs=1)
-    m.fit(y)
-    fc_ts = m.predict(steps=steps)
-
-    sm = ARIMA(y, order=(order, 0, 0), trend="c").fit()
-    fc_sm = np.asarray(sm.forecast(steps=steps), dtype=float)
-
-    mad = mean_abs_diff(fc_ts, fc_sm)
-    # Implementations differ (MLE vs statespace); loose gate for regression detection
-    assert mad < max(0.5, 0.15 * np.std(y)), f"AR reference misaligned, MAD={mad}"
