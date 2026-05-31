@@ -192,9 +192,15 @@ class PmdarimaFittedARIMA:
         inverse_forecast_fn: Optional[
             Callable[[Union[np.ndarray, List[float]]], np.ndarray]
         ] = None,
+        original_data: Optional[np.ndarray] = None,
     ):
         self.order = (int(order[0]), int(order[1]), int(order[2]))
         self._data = np.asarray(data, dtype=float).ravel()
+        self._original_data = (
+            np.asarray(original_data, dtype=float).ravel()
+            if original_data is not None
+            else self._data.copy()
+        )
         self._model = model
         self.search_bounds = dict(search_bounds)
         self.linear_timing_: Dict[str, float] = {}
@@ -521,7 +527,12 @@ class TSLibService:
         linear_timing = tracker.finish()
         tracker.log_summary_block("resumen lineal (fit auto_arima)", linear_timing)
         out = PmdarimaFittedARIMA(
-            order, y, model, bounds, inverse_forecast_fn=inv
+            order,
+            y,
+            model,
+            bounds,
+            inverse_forecast_fn=inv,
+            original_data=np.asarray(data, dtype=float).ravel(),
         )
         out.linear_timing_ = linear_timing
         return out
@@ -682,6 +693,7 @@ class TSLibService:
         steps: int = 10,
         validation_report: Optional[Dict[str, Any]] = None,
         grid_mode: str = "acf_pacf",
+        fixed_order: Optional[Tuple[int, int, int]] = None,
     ) -> Tuple[Any, Dict[str, Any], Dict[str, float]]:
         """
         Parallel ARIMA fit + forecast with wall-clock breakdown (terminal logs).
@@ -698,6 +710,7 @@ class TSLibService:
                 verbose=False,
                 validation_report=validation_report,
                 grid_mode=grid_mode,
+                fixed_order=fixed_order,
             )
         with pipeline.step("paralelo_workflow_forecast"):
             forecast = self.get_parallel_arima_forecast(
@@ -1255,6 +1268,7 @@ class TSLibService:
         grid_mode: str = "acf_pacf",
         manual_max_p: Optional[int] = None,
         manual_max_q: Optional[int] = None,
+        fixed_order: Optional[Tuple[int, int, int]] = None,
     ) -> Any:
         """
         Fit ARIMA via Spark ``ParallelARIMAWorkflow`` (11-step methodology).
@@ -1276,6 +1290,8 @@ class TSLibService:
         if grid_mode == "manual":
             wf_kw["manual_max_p"] = manual_max_p
             wf_kw["manual_max_q"] = manual_max_q
+        if fixed_order is not None:
+            wf_kw["fixed_order"] = tuple(int(x) for x in fixed_order)
         workflow = ParallelARIMAWorkflow(**wf_kw)
         workflow.fit(data_clean)
         setattr(workflow, "backend_", "spark")
@@ -1415,6 +1431,7 @@ class TSLibService:
         order: Tuple[int, ...],
         steps: int = 10,
         validation_report: Optional[Dict[str, Any]] = None,
+        fixed_order: Optional[Tuple[int, int, int]] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         """
         Fit/forecast via Spark: ARIMA uses ``ParallelARIMAWorkflow``; AR uses ``ParallelARWorkflow``;
@@ -1433,6 +1450,7 @@ class TSLibService:
                 data=data_clean,
                 steps=steps,
                 validation_report=validation_report,
+                fixed_order=fixed_order,
             )
             return workflow, forecast
 
@@ -1752,18 +1770,55 @@ class TSLibService:
             metrics["mape"] = (std_val / abs(mean_val)) * 100 if mean_val != 0 else 5.0
         return metrics
 
+    def _fitted_values_for_metrics(self, model: Any) -> Optional[np.ndarray]:
+        """In-sample one-step fitted values when available."""
+        try:
+            inner = getattr(model, "_model", None)
+            if inner is not None and hasattr(inner, "predict_in_sample"):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    fv = inner.predict_in_sample()
+                return np.asarray(fv, dtype=float).ravel()
+            result = getattr(model, "_result", None)
+            if result is not None and hasattr(result, "fittedvalues"):
+                return np.asarray(result.fittedvalues, dtype=float).ravel()
+        except Exception as e:
+            logger.debug("Could not read fitted values: %s", e)
+        return None
+
     def get_residual_error_metrics(self, model: Any) -> Dict[str, Optional[float]]:
-        """In-sample MAE / RMSE from model residuals."""
+        """In-sample MAE / RMSE from residuals; MAPE from actual vs fitted."""
         try:
             if not hasattr(model, "get_residuals"):
                 return {}
             r = np.asarray(model.get_residuals(), dtype=float).ravel()
             if r.size == 0:
                 return {}
-            return {
+            out: Dict[str, Optional[float]] = {
                 "mae": float(np.mean(np.abs(r))),
                 "rmse": float(np.sqrt(np.mean(r ** 2))),
             }
+
+            actual = getattr(model, "_original_data", None)
+            if actual is None:
+                actual = getattr(model, "_data", None)
+            fitted = self._fitted_values_for_metrics(model)
+            if actual is not None and fitted is not None:
+                a = np.asarray(actual, dtype=float).ravel()
+                f = np.asarray(fitted, dtype=float).ravel()
+                n = min(len(a), len(f))
+                if n > 0:
+                    a = a[-n:]
+                    f = f[-n:]
+                    inv = getattr(model, "_inverse_forecast_fn", None)
+                    if inv is not None:
+                        f = np.asarray(inv(f), dtype=float).ravel()
+                    from tslib.metrics.evaluation import ForecastMetrics
+
+                    mape = float(ForecastMetrics.mape(a, f))
+                    if np.isfinite(mape):
+                        out["mape"] = mape
+            return out
         except Exception as e:
             logger.exception("Error computing residual metrics: %s", e)
             return {}

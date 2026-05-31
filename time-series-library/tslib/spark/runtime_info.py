@@ -11,11 +11,23 @@ from typing import Any, Dict, Optional, Tuple
 
 _SPARK_LOGGER = logging.getLogger("tslib.spark")
 _PREFIX = "[SPARK-INIT]"
+_VERBOSE = os.environ.get("TSLIB_VERBOSE_TIMING", "").strip() in ("1", "true", "yes")
 
 
 def _emit(message: str) -> None:
-    print(message, flush=True)
     _SPARK_LOGGER.info("%s", message)
+    if _VERBOSE:
+        print(message, flush=True)
+
+
+def configure_quiet_spark(spark: Any) -> None:
+    """Reduce Spark JVM and Py4J log noise after session creation."""
+    try:
+        spark.sparkContext.setLogLevel("ERROR")
+    except Exception:
+        pass
+    for name in ("py4j", "py4j.clientserver", "py4j.java_gateway"):
+        logging.getLogger(name).setLevel(logging.ERROR)
 
 
 def _conf_get(conf: Any, key: str, default: str = "") -> str:

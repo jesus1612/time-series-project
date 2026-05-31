@@ -7,17 +7,20 @@ Use logger name ``tslib.arima.timing`` (INFO). Also prints when handlers are abs
 from __future__ import annotations
 
 import logging
+import os
 import time
 from contextlib import contextmanager
 from typing import Dict, Iterator, Optional
 
 _TIMING_LOGGER = logging.getLogger("tslib.arima.timing")
 _PREFIX = "[ARIMA-TIMING]"
+_VERBOSE = os.environ.get("TSLIB_VERBOSE_TIMING", "").strip() in ("1", "true", "yes")
 
 
 def _emit(message: str) -> None:
-    print(message, flush=True)
     _TIMING_LOGGER.info("%s", message)
+    if _VERBOSE:
+        print(message, flush=True)
 
 
 class TimingTracker:
@@ -58,6 +61,8 @@ class TimingTracker:
         return dict(self.steps)
 
     def log_summary_block(self, title: str, timings: Dict[str, float]) -> None:
+        if not _VERBOSE:
+            return
         _emit(f"{_PREFIX} — {title}")
         for k in sorted(timings.keys()):
             if k == "total_s":

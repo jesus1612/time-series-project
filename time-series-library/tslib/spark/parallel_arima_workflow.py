@@ -116,6 +116,7 @@ class ParallelARIMAWorkflow:
                  acf_pacf_max_lag: Optional[int] = None,
                  full_sample_reconcile: bool = True,
                  full_sample_reconcile_top_k: int = 15,
+                 fixed_order: Optional[Tuple[int, int, int]] = None,
                  execution_mode: Literal["spark", "sequential"] = "spark",
                  random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """Initialize ARIMA workflow (Spark distributed or sequential driver)."""
@@ -203,6 +204,14 @@ class ParallelARIMAWorkflow:
         self._full_sample_reconcile = bool(full_sample_reconcile)
         self._full_sample_reconcile_top_k = max(1, int(full_sample_reconcile_top_k))
         self._random_seed = random_seed
+        if fixed_order is not None:
+            fo = tuple(int(x) for x in fixed_order)
+            if len(fo) != 3:
+                raise ValueError("fixed_order must be (p, d, q)")
+            self._fixed_order: Optional[Tuple[int, int, int]] = fo
+            self._full_sample_reconcile = False
+        else:
+            self._fixed_order = None
 
         if self.verbose:
             label = (
@@ -2309,47 +2318,63 @@ class ParallelARIMAWorkflow:
             else:
                 working_data = data.copy()
 
-        with tracker.step("step04_grid_pq_acf_pacf", detail=f"grid_mode={self._grid_mode}"):
+        if self._fixed_order is not None:
+            fp, fd, fq = self._fixed_order
             config = self._determine_parameter_ranges(n)
-            config = self._apply_grid_mode_to_config(config, working_data, d, n)
             self._config.update(config)
             self._config["grid_mode"] = self._grid_mode
-            self._config["d_max"] = self._d_max
-            self.results_["config"] = {
-                **self._config,
-            }
-            combinations = self._generate_parameter_combinations(
-                d, config["max_p"], config["max_q"]
-            )
-
-        with tracker.step("step05_sliding_windows"):
-            sliding_windows = self._create_sliding_windows(
-                working_data,
-                config["num_sliding_windows"],
-                config["overlap_sliding"],
-            )
-
-        step56_key = (
-            "step06_07_sequential_sliding_fit"
-            if self._execution_mode == "sequential"
-            else "step06_07_spark_sliding_fit"
-        )
-        with tracker.step(
-            step56_key,
-            detail=f"ventanas={len(sliding_windows)} combos={len(combinations)}",
-        ):
-            sliding_results = self._fit_models_parallel_sliding(
-                sliding_windows, combinations
-            )
-
-        with tracker.step("step08_global_selection_aicc"):
-            best_order, confidence = self._select_global_model(sliding_results)
-        if self._full_sample_reconcile:
-            with tracker.step("step08b_full_sample_reconcile"):
-                best_order, confidence = self._reconcile_order_full_sample_aic(
-                    working_data, best_order, confidence
+            self._config["fixed_order"] = self._fixed_order
+            self.results_["config"] = {**self._config}
+            best_order = (fp, fd, fq)
+            confidence = 1.0
+            sliding_windows: List[Dict[str, Any]] = []
+            combinations = []
+            sliding_results: Dict[Any, Any] = {}
+            self.order_ = best_order
+            if self.verbose:
+                print(f"\n  Orden fijo (manual): ARIMA{best_order}")
+        else:
+            with tracker.step("step04_grid_pq_acf_pacf", detail=f"grid_mode={self._grid_mode}"):
+                config = self._determine_parameter_ranges(n)
+                config = self._apply_grid_mode_to_config(config, working_data, d, n)
+                self._config.update(config)
+                self._config["grid_mode"] = self._grid_mode
+                self._config["d_max"] = self._d_max
+                self.results_["config"] = {
+                    **self._config,
+                }
+                combinations = self._generate_parameter_combinations(
+                    d, config["max_p"], config["max_q"]
                 )
-        self.order_ = best_order
+
+            with tracker.step("step05_sliding_windows"):
+                sliding_windows = self._create_sliding_windows(
+                    working_data,
+                    config["num_sliding_windows"],
+                    config["overlap_sliding"],
+                )
+
+            step56_key = (
+                "step06_07_sequential_sliding_fit"
+                if self._execution_mode == "sequential"
+                else "step06_07_spark_sliding_fit"
+            )
+            with tracker.step(
+                step56_key,
+                detail=f"ventanas={len(sliding_windows)} combos={len(combinations)}",
+            ):
+                sliding_results = self._fit_models_parallel_sliding(
+                    sliding_windows, combinations
+                )
+
+            with tracker.step("step08_global_selection_aicc"):
+                best_order, confidence = self._select_global_model(sliding_results)
+            if self._full_sample_reconcile:
+                with tracker.step("step08b_full_sample_reconcile"):
+                    best_order, confidence = self._reconcile_order_full_sample_aic(
+                        working_data, best_order, confidence
+                    )
+            self.order_ = best_order
 
         with tracker.step("step09_fixed_windows"):
             fixed_windows = self._create_fixed_windows(

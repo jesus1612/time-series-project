@@ -43,6 +43,7 @@ from services.execution_log import (
     push_exec_log,
     reset_exec_log,
     short_error,
+    engine_log_session,
 )
 from services.chunked_ingestion import (
     inspect_csv_path,
@@ -1341,19 +1342,48 @@ def server(input, output, session):
             raw = None
         mt = _effective_model_type_display(raw, state.get("model_type"))
         model_type = mt if mt is not None else "—"
-        value_col = state.get("value_column", "N/A")
+        value_col = state.get("value_column", "—")
         auto_select = input.auto_select() if hasattr(input, 'auto_select') else True
-        exec_meta = state.get("execution_metadata", {}) or {}
-        order_text = exec_meta.get("effective_order")
-        parallel_backend = exec_meta.get("parallel_backend")
-        
+
+        manual_order = None
+        if not auto_select and mt == "ARIMA":
+            try:
+                manual_order = (
+                    int(input.p_order()),
+                    int(input.d_order()),
+                    int(input.q_order()),
+                )
+            except Exception:
+                manual_order = None
+        elif not auto_select and mt in ("AR", "MA", "ARMA", "SARIMA"):
+            try:
+                if mt == "AR":
+                    manual_order = (int(input.p_order()),)
+                elif mt == "MA":
+                    manual_order = (int(input.q_order()),)
+                elif mt == "ARMA":
+                    manual_order = (int(input.p_order()), int(input.q_order()))
+            except Exception:
+                manual_order = None
+
+        rows = [
+            ("Modelo", model_type),
+            ("Columna", value_col),
+            ("Selección", "Automática" if auto_select else "Manual"),
+        ]
+        if manual_order is not None:
+            rows.append(("Orden", order_label(mt or "", manual_order)))
+
         return ui.div(
-            ui.tags.p(f"Modelo: {model_type}"),
-            ui.tags.p(f"Columna de datos: {value_col}"),
-            ui.tags.p(f"Auto-selección: {'Sí' if auto_select else 'No'}"),
-            ui.tags.p(f"Orden efectivo: {order_text}") if order_text else None,
-            ui.tags.p(f"Backend paralelo (Spark): {parallel_backend}") if parallel_backend else None,
-            class_="text-muted"
+            *[
+                ui.div(
+                    ui.tags.span(label, class_="exec-summary-label"),
+                    ui.tags.span(value, class_="exec-summary-value"),
+                    class_="exec-summary-row",
+                )
+                for label, value in rows
+            ],
+            class_="exec-summary-panel",
         )
 
     @render.ui
@@ -1422,20 +1452,9 @@ def server(input, output, session):
             )
         
         model_type = state.get("model_type", "N/A")
-        fitted_model = state.get("fitted_model")
-        
-        if fitted_model and hasattr(fitted_model, 'order'):
-            order = fitted_model.order
-            if isinstance(order, tuple):
-                order_str = f"{order}"
-            else:
-                order_str = f"({order})"
-        else:
-            order_str = "N/A"
         
         return ui.div(
-            ui.tags.p(f"Tipo de Modelo: {model_type}"),
-            ui.tags.p(f"Orden: {order_str}"),
+            ui.tags.p(model_type, class_="results-model-name"),
             class_="text-muted"
         )
 
@@ -1988,7 +2007,7 @@ def server(input, output, session):
         """Show linear model title (statsmodels for ARIMA, TSLib for AR/MA/ARMA)."""
         mt = app_state.get().get("model_type")
         if mt == "ARIMA":
-            label = "Modelo tradicional (pmdarima auto_arima)"
+            label = "Modelo tradicional"
         elif mt in ("AR", "MA", "ARMA"):
             label = "Modelo lineal (statsmodels)"
         elif mt == "SARIMA":
@@ -1996,312 +2015,6 @@ def server(input, output, session):
         else:
             label = "Modelo lineal (TSLib)"
         return ui.tags.h4(label, class_="mb-3")
-    
-    @render.ui
-    def parallel_model_section():
-        """Render parallel model section"""
-        state = app_state.get()
-        model_type = state.get("model_type")
-        parallel_workflow = state.get("parallel_workflow")
-        
-        # Check if parallel model was executed
-        if parallel_workflow is None:
-            state = app_state.get()
-            execution_log = state.get("execution_log", [])
-            # Find error messages related to parallel model
-            error_messages = [log for log in execution_log if "Error" in log or "error" in log or "⚠" in log]
-            
-            error_text = "El modelo paralelo no está disponible. Puede que haya ocurrido un error durante la ejecución."
-            if error_messages:
-                error_text += f"\n\nÚltimos mensajes de error:\n" + "\n".join(error_messages[-3:])  # Show last 3 error messages
-            
-            return ui.div(
-                ui.tags.p(error_text, class_="text-muted"),
-                ui.tags.p("Revisa los logs en la consola para más detalles.", class_="text-muted", style="font-size: 0.9em;"),
-                class_="mb-4"
-            )
-        
-        return ui.div(
-            # Parallel model info
-            ui.div(
-                ui.tags.h5("Información del modelo paralelo:"),
-                ui.output_ui("parallel_model_info_ui"),
-                class_="mb-4"
-            ),
-            # Forecast distance metrics (L vs P); AIC/BIC/orden están en «Métricas de evaluación»
-            ui.div(
-                ui.tags.h5("Pronósticos (tradicional vs paralelo):"),
-                ui.output_ui("parallel_metrics_cards"),
-                class_="mb-4"
-            ),
-            ui.div(
-                ui.tags.h5("Pronóstico paralelo (Spark)"),
-                ui.tags.p(
-                    "Con ARIMA y ambas rutas, el gráfico principal muestra verde = tradicional, rosa = paralelo.",
-                    class_="text-muted small mb-2",
-                ),
-                output_widget("parallel_forecast_plot", height="420px"),
-                class_="mb-4"
-            ),
-            ui.div(
-                ui.tags.h5("Detalle tabla paralela"),
-                ui.output_ui("parallel_forecast_table_ui"),
-                class_="mb-4"
-            )
-        )
-    
-    @render.ui
-    def parallel_model_info_ui():
-        """Show parallel model information"""
-        state = app_state.get()
-        parallel_workflow = state.get("parallel_workflow")
-        model_type = state.get("model_type", "N/A")
-        
-        if not parallel_workflow:
-            return ui.div(ui.tags.p("No hay información disponible", class_="text-muted"))
-
-        # Get metrics
-        metrics = tslib_service.get_parallel_model_metrics(parallel_workflow, model_type=model_type)
-        order = metrics.get('order', 'N/A')
-        backend = metrics.get("backend", "N/A")
-        backend_desc = "Spark distribuido." if backend == "spark" else "N/A"
-        lines = [
-            ui.tags.p(f"Tipo de modelo: {model_type} (paralelo)"),
-            ui.tags.p(f"Orden: {order}"),
-            ui.tags.p(f"Backend: {backend} — {backend_desc}"),
-            ui.tags.p(
-                "Tiempos detallados (lineal, paralelo, warm-up Spark, distribución DF): gráfico de barras arriba.",
-                class_="small",
-            ),
-        ]
-
-        return ui.div(*lines, class_="text-muted")
-    
-    @render.ui
-    def parallel_metrics_cards():
-        """ARIMA: error metrics for parallel route; other models: workflow metrics."""
-        state = app_state.get()
-        parallel_workflow = state.get("parallel_workflow")
-        model_type = state.get("model_type", "N/A")
-        
-        if not parallel_workflow:
-            return ui.div(ui.tags.p("No hay métricas disponibles", class_="text-muted"))
-        
-        em = state.get("execution_metadata") or {}
-        err_par = em.get("error_metrics_parallel") or {}
-        cards = []
-
-        if model_type == "ARIMA" and err_par:
-            if err_par.get("mae") is not None:
-                cards.append(create_metric_card(f"{float(err_par['mae']):.4f}", "MAE (paralelo)", "📉"))
-            if err_par.get("rmse") is not None:
-                cards.append(create_metric_card(f"{float(err_par['rmse']):.4f}", "RMSE (paralelo)", "📉"))
-            if err_par.get("mape") is not None:
-                cards.append(create_metric_card(f"{float(err_par['mape']):.2f}", "MAPE % (paralelo)", "📉"))
-            if cards:
-                return ui.div(*cards, class_="metrics-grid")
-            return ui.div(
-                ui.tags.p("Sin métricas de backtest del workflow paralelo.", class_="text-muted")
-            )
-
-        metrics = tslib_service.get_parallel_model_metrics(parallel_workflow, model_type=model_type)
-
-        if model_type in ("AR", "MA", "ARMA"):
-            comparison = em.get("forecast_comparison") or {}
-            if comparison:
-                cards.append(
-                    create_metric_card(
-                        f"{comparison.get('mae_diff', 0):.4f}",
-                        "MAE |L−P|",
-                        "↔️",
-                    )
-                )
-                cards.append(
-                    create_metric_card(
-                        f"{comparison.get('rmse_diff', 0):.4f}",
-                        "RMSE (L vs P)",
-                        "↔️",
-                    )
-                )
-                if comparison.get("mape_diff") is not None:
-                    cards.append(
-                        create_metric_card(
-                            f"{comparison.get('mape_diff', 0):.2f}",
-                            "MAPE* dif.",
-                            "↔️",
-                        )
-                    )
-            if cards:
-                return ui.div(*cards, class_="metrics-grid")
-
-        if metrics.get("order"):
-            cards.append(
-                create_metric_card(
-                    metrics.get("order", "N/A"),
-                    "Orden",
-                    "⚙️",
-                )
-            )
-        if metrics.get("aic") is not None:
-            cards.append(
-                create_metric_card(
-                    f"{float(metrics['aic']):.2f}",
-                    "AIC",
-                    "📊",
-                )
-            )
-        if metrics.get("bic") is not None:
-            cards.append(
-                create_metric_card(
-                    f"{float(metrics['bic']):.2f}",
-                    "BIC",
-                    "📊",
-                )
-            )
-        if metrics.get("mae") is not None:
-            cards.append(
-                create_metric_card(
-                    f"{float(metrics['mae']):.4f}",
-                    "MAE",
-                    "📊",
-                )
-            )
-        if metrics.get("rmse") is not None:
-            cards.append(
-                create_metric_card(
-                    f"{float(metrics['rmse']):.4f}",
-                    "RMSE",
-                    "📊",
-                )
-            )
-        if metrics.get("mape") is not None:
-            cards.append(
-                create_metric_card(
-                    f"{float(metrics['mape']):.2f}",
-                    "MAPE",
-                    "📊",
-                )
-            )
-
-        if not cards:
-            return ui.div(ui.tags.p("No hay métricas disponibles", class_="text-muted"))
-
-        return ui.div(*cards, class_="metrics-grid")
-    
-    @render_plotly
-    def parallel_forecast_plot():
-        """Misma vista que el pronóstico principal cuando hay lineal + paralelo (ARIMA), Plotly."""
-        state = app_state.get()
-        if not state.get("analysis_complete"):
-            return _plotly_empty_fig("Ejecuta el análisis primero")
-
-        if (
-            state.get("model_type") in ("ARIMA", "SARIMA", "AR", "MA", "ARMA")
-            and state.get("forecast_results")
-            and state.get("parallel_forecast_results")
-            and _has_forecast_values(state.get("forecast_results"))
-            and _has_forecast_values(state.get("parallel_forecast_results"))
-        ):
-            return _figure_arima_lineal_vs_paralelo_plotly()
-
-        df = uploaded_dataframe.get()
-        value_col = state.get("value_column")
-        parallel_forecast_results = state.get("parallel_forecast_results")
-
-        if not parallel_forecast_results or (df is None and state.get("last_modeling_value_vector") is None):
-            return _plotly_empty_fig("No hay pronóstico paralelo disponible")
-
-        historical = _historical_series_for_results_plots(state, df, value_col)
-        if np.any(np.isnan(historical)):
-            mask = np.isnan(historical)
-            indices = np.arange(len(historical))
-            if np.any(~mask):
-                historical[mask] = np.interp(indices[mask], indices[~mask], historical[~mask])
-            else:
-                historical = np.zeros_like(historical)
-
-        forecast = np.asarray(parallel_forecast_results.get("forecast", []), dtype=float).ravel()
-        lower = parallel_forecast_results.get("lower_bound")
-        upper = parallel_forecast_results.get("upper_bound")
-        n_hist = len(historical)
-        n_f = len(forecast)
-        fx = list(range(n_hist, n_hist + n_f))
-
-        fig = go.Figure()
-        fig.add_trace(
-            go.Scatter(
-                x=list(range(n_hist)),
-                y=np.asarray(historical, dtype=float).tolist(),
-                mode="lines",
-                name="Histórico",
-                line=dict(color="#00d4aa", width=1.5),
-            )
-        )
-        lo = np.asarray(lower, dtype=float).ravel() if lower is not None else None
-        up = np.asarray(upper, dtype=float).ravel() if upper is not None else None
-        if lo is not None and up is not None and len(lo) >= n_f and len(up) >= n_f:
-            fig.add_trace(
-                go.Scatter(
-                    x=fx + fx[::-1],
-                    y=lo[:n_f].tolist() + up[:n_f][::-1].tolist(),
-                    fill="toself",
-                    fillcolor="rgba(42,157,143,0.2)",
-                    line=dict(color="rgba(0,0,0,0)"),
-                    name="IC 95%",
-                    hoverinfo="skip",
-                )
-            )
-        fig.add_trace(
-            go.Scatter(
-                x=fx,
-                y=forecast.tolist(),
-                mode="lines",
-                name="Pronóstico paralelo",
-                line=dict(color=_COL_ARIMA_PARALELO, width=1.5, dash="dash"),
-            )
-        )
-        return _plotly_forecast_layout(fig, "Pronóstico — ruta paralela")
-    
-    @render.ui
-    def parallel_forecast_table_ui():
-        """Render parallel forecast table"""
-        state = app_state.get()
-        if not state.get("analysis_complete"):
-            return ui.div(ui.tags.p("Ejecuta el análisis primero", class_="text-muted"))
-
-        if (
-            state.get("model_type") in ("ARIMA", "SARIMA", "AR", "MA", "ARMA")
-            and _has_forecast_values(state.get("forecast_results"))
-            and _has_forecast_values(state.get("parallel_forecast_results"))
-        ):
-            return ui.div(
-                ui.tags.p(
-                    "La tabla comparativa lineal / paralelo / |L−P| está en la sección «Valores del pronóstico» arriba.",
-                    class_="text-muted small",
-                )
-            )
-        
-        parallel_forecast_results = state.get("parallel_forecast_results")
-        if not parallel_forecast_results:
-            return ui.div(ui.tags.p("No hay pronóstico paralelo disponible", class_="text-muted"))
-        
-        forecast = parallel_forecast_results.get('forecast', [])
-        lower = parallel_forecast_results.get('lower_bound')
-        upper = parallel_forecast_results.get('upper_bound')
-        
-        # Create table data
-        table_data = []
-        for i, val in enumerate(forecast, 1):
-            row = [f"t+{i}", f"{val:.4f}"]
-            if lower is not None and upper is not None:
-                row.extend([f"{lower[i-1]:.4f}", f"{upper[i-1]:.4f}"])
-            table_data.append(row)
-        
-        headers = ["Paso", "Pronóstico"]
-        if lower is not None:
-            headers.extend(["Límite Inferior", "Límite Superior"])
-        
-        return create_data_table(table_data, headers=headers)
     
     # File upload handler
     @reactive.effect
@@ -2747,640 +2460,665 @@ def server(input, output, session):
             return
         
         try:
-            validation_bundle = state.get("validation_report") or {}
-            quality_report = validation_bundle.get("quality_report") or {}
+            with engine_log_session(app_state):
+                validation_bundle = state.get("validation_report") or {}
+                quality_report = validation_bundle.get("quality_report") or {}
 
-            # Get data: upload = full column in memory; local_csv = streaming tail from disk
-            if state.get("data_source_mode") == "local_csv" and state.get("data_path"):
-                n_tail = int(state.get("heavy_modeling_rows") or 50_000)
-                data = load_value_column_tail(
-                    state["data_path"],
-                    value_col,
-                    tail_max=n_tail,
-                )
-                if data.size == 0:
-                    raise ValueError(
-                        "No hay valores numéricos finitos en la cola del CSV para la columna seleccionada."
+                # Get data: upload = full column in memory; local_csv = streaming tail from disk
+                if state.get("data_source_mode") == "local_csv" and state.get("data_path"):
+                    n_tail = int(state.get("heavy_modeling_rows") or 50_000)
+                    data = load_value_column_tail(
+                        state["data_path"],
+                        value_col,
+                        tail_max=n_tail,
                     )
-            else:
-                df_fit = _sort_dataframe_by_date_column(df, state.get("date_column"))
-                if pd.api.types.is_numeric_dtype(df_fit[value_col]):
-                    data = df_fit[value_col].values
-                else:
-                    data = tslib_service.convert_to_numeric(df_fit, value_col).values
-
-            data = np.asarray(data, dtype=float).ravel()
-            modeling_vector_for_ui = data.copy()
-
-            # Get model parameters
-            auto_select = input.auto_select() if hasattr(input, 'auto_select') else True
-            forecast_steps = input.forecast_steps() if hasattr(input, 'forecast_steps') else 10
-            include_conf = input.include_confidence() if hasattr(input, 'include_confidence') else True
-            
-            # Determine order based on model type and auto_select
-            if auto_select:
-                order = None  # Will be auto-selected
-            else:
-                if model_type == "AR":
-                    p = input.p_order() if hasattr(input, 'p_order') else 1
-                    order = (p,)
-                elif model_type == "MA":
-                    q = input.q_order() if hasattr(input, 'q_order') else 1
-                    order = (q,)
-                elif model_type == "ARMA":
-                    p = input.p_order() if hasattr(input, 'p_order') else 1
-                    q = input.q_order() if hasattr(input, 'q_order') else 1
-                    order = (p, q)
-                elif model_type == "ARIMA":
-                    p = input.p_order() if hasattr(input, 'p_order') else 1
-                    d = input.d_order() if hasattr(input, 'd_order') else 1
-                    q = input.q_order() if hasattr(input, 'q_order') else 1
-                    order = (p, d, q)
-                elif model_type == "SARIMA":
-                    p = input.p_order() if hasattr(input, "p_order") else 1
-                    d = input.d_order() if hasattr(input, "d_order") else 1
-                    q = input.q_order() if hasattr(input, "q_order") else 1
-                    P = input.P_order() if hasattr(input, "P_order") else 1
-                    D = input.D_order() if hasattr(input, "D_order") else 1
-                    Q = input.Q_order() if hasattr(input, "Q_order") else 1
-                    m = input.m_order() if hasattr(input, "m_order") else 12
-                    order = (p, d, q, P, D, Q, m)
-            
-            runtime_msgs: list[str] = []
-            sequential_workflow = None
-            time_sequential_fit_s = None
-            sequential_fit_step_timing: Dict[str, float] = {}
-            effective_order = None
-            new_state = state.copy()
-            reset_exec_log(app_state)
-            await log("Iniciando análisis…")
-            await log(f"Modelo: {model_type} · {len(data)} observaciones")
-            new_state = app_state.get().copy()
-            new_state["runtime_warnings"] = []
-            app_state.set(new_state)
-
-            def _spark_placeholder_order(mt: str, ord_: Optional[Tuple[int, ...]]) -> Tuple[int, ...]:
-                if ord_ is not None:
-                    return ord_
-                if mt in ["AR", "MA"]:
-                    return (1,)
-                if mt == "ARMA":
-                    return (1, 1)
-                if mt == "SARIMA":
-                    return (1, 1, 1, 1, 1, 1, 12)
-                return (1, 1, 1)
-
-            placeholder_order = _spark_placeholder_order(model_type, order)
-
-            if model_type == "SARIMA":
-                parallel_workflow = None
-                parallel_forecast_results = None
-                time_parallel_fit_s = None
-                await log("Ajuste paralelo (Spark)…")
-                try:
-                    t_par0 = time.perf_counter()
-                    parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
-                        data=data,
-                        model_type=model_type,
-                        order=placeholder_order,
-                        steps=forecast_steps,
-                        validation_report=quality_report,
-                    )
-                    time_parallel_fit_s = float(time.perf_counter() - t_par0)
-                    po = getattr(parallel_workflow, "order_", None)
-                    if po is not None:
-                        await log(f"Paralelo listo · {order_label('SARIMA', tuple(po))}")
-                    else:
-                        await log("Paralelo listo")
-                except Exception as e:
-                    logger.error("SARIMA parallel failed: %s", e)
-                    logger.error(traceback.format_exc())
-                    await log(short_error("Paralelo", e))
-
-                if parallel_forecast_results:
-                    runtime_msgs.extend(
-                        parallel_forecast_results.get("parallel_runtime_warnings") or []
-                    )
-
-                if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
-                    sm_order = tuple(int(x) for x in parallel_workflow.order_)
-                elif order is not None and len(order) == 7:
-                    sm_order = tuple(int(x) for x in order)
-                else:
-                    sm_order = (1, 1, 1, 1, 1, 1, 12)
-                    runtime_msgs.append(
-                        "SARIMA lineal: orden (1,1,1)x(1,1,1)_12 por defecto (sin orden del workflow ni manual completo)."
-                    )
-
-                await log("Ajuste lineal…")
-
-                t_lin0 = time.perf_counter()
-
-                def _fit_linear_sarima():
-                    if parallel_workflow is not None and getattr(
-                        parallel_workflow, "working_data_", None
-                    ) is not None:
-                        return tslib_service.fit_sarima_aligned_to_parallel_workflow(
-                            parallel_workflow
+                    if data.size == 0:
+                        raise ValueError(
+                            "No hay valores numéricos finitos en la cola del CSV para la columna seleccionada."
                         )
-                    return tslib_service.fit_model(
-                        data=np.asarray(data, dtype=float),
-                        model_type="SARIMA",
-                        order=sm_order,
-                        auto_select=False,
-                    )
+                else:
+                    df_fit = _sort_dataframe_by_date_column(df, state.get("date_column"))
+                    if pd.api.types.is_numeric_dtype(df_fit[value_col]):
+                        data = df_fit[value_col].values
+                    else:
+                        data = tslib_service.convert_to_numeric(df_fit, value_col).values
 
-                fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_sarima)
-                time_linear_fit_s = float(time.perf_counter() - t_lin0)
-                time_statsmodels_fit_s = None
-                runtime_msgs.extend(w_fit)
+                data = np.asarray(data, dtype=float).ravel()
+                modeling_vector_for_ui = data.copy()
 
-                effective_order = getattr(fitted_model, "order", sm_order)
-                await log(f"Lineal listo · {order_label('SARIMA', effective_order)}")
-
-                await log("Generando pronóstico…")
-
-                forecast_results, w_fc = run_with_recorded_warnings(
-                    lambda: tslib_service.get_forecast(
-                        model=fitted_model,
-                        steps=forecast_steps,
-                        return_conf_int=include_conf,
-                    )
-                )
-                runtime_msgs.extend(w_fc)
-
-            elif model_type == "ARIMA":
-                from tslib.utils.timing_tracker import TimingTracker
-
-                parallel_workflow = None
-                parallel_forecast_results = None
-                time_parallel_fit_s = None
-                time_parallel_forecast_s = None
-                time_parallel_total_s = None
+                # Get model parameters
+                auto_select = input.auto_select() if hasattr(input, 'auto_select') else True
+                forecast_steps = input.forecast_steps() if hasattr(input, 'forecast_steps') else 10
+                include_conf = input.include_confidence() if hasattr(input, 'include_confidence') else True
+            
+                # Determine order based on model type and auto_select
+                if auto_select:
+                    order = None  # Will be auto-selected
+                else:
+                    if model_type == "AR":
+                        p = input.p_order() if hasattr(input, 'p_order') else 1
+                        order = (p,)
+                    elif model_type == "MA":
+                        q = input.q_order() if hasattr(input, 'q_order') else 1
+                        order = (q,)
+                    elif model_type == "ARMA":
+                        p = input.p_order() if hasattr(input, 'p_order') else 1
+                        q = input.q_order() if hasattr(input, 'q_order') else 1
+                        order = (p, q)
+                    elif model_type == "ARIMA":
+                        p = input.p_order() if hasattr(input, 'p_order') else 1
+                        d = input.d_order() if hasattr(input, 'd_order') else 1
+                        q = input.q_order() if hasattr(input, 'q_order') else 1
+                        order = (p, d, q)
+                    elif model_type == "SARIMA":
+                        p = input.p_order() if hasattr(input, "p_order") else 1
+                        d = input.d_order() if hasattr(input, "d_order") else 1
+                        q = input.q_order() if hasattr(input, "q_order") else 1
+                        P = input.P_order() if hasattr(input, "P_order") else 1
+                        D = input.D_order() if hasattr(input, "D_order") else 1
+                        Q = input.Q_order() if hasattr(input, "Q_order") else 1
+                        m = input.m_order() if hasattr(input, "m_order") else 12
+                        order = (p, d, q, P, D, Q, m)
+            
+                runtime_msgs: list[str] = []
+                sequential_workflow = None
                 time_sequential_fit_s = None
-                sequential_fit_step_timing = {}
-                time_linear_forecast_s = None
-                time_linear_total_s = None
-                time_linear_fit_s = None
-                time_statsmodels_fit_s = None
-                parallel_pipeline_timing: Dict[str, float] = {}
-                parallel_workflow_step_timing: Dict[str, float] = {}
-                linear_pipeline_timing: Dict[str, float] = {}
-                linear_fit_step_timing: Dict[str, float] = {}
-                arima_run_timing: Dict[str, float] = {}
-                forecast_results = None
-                fitted_model = None
-
-                arima_run = TimingTracker("arima_completo_app")
-                arima_run.start()
-
-                await log("Ajuste paralelo (Spark)…")
-                try:
-                    with arima_run.step("paralelo_pipeline"):
-                        parallel_workflow, parallel_forecast_results = (
-                            tslib_service.fit_parallel_model_spark(
-                                data=data,
-                                model_type=model_type,
-                                order=placeholder_order,
-                                steps=forecast_steps,
-                                validation_report=quality_report,
-                            )
-                        )
-                    parallel_pipeline_timing = dict(
-                        getattr(parallel_workflow, "pipeline_timing_", None) or {}
-                    )
-                    parallel_workflow_step_timing = dict(
-                        getattr(parallel_workflow, "workflow_step_timing_", None)
-                        or tslib_service.get_workflow_spark_timing(parallel_workflow)
-                    )
-                    time_parallel_fit_s = parallel_pipeline_timing.get("paralelo_workflow_fit")
-                    time_parallel_forecast_s = parallel_pipeline_timing.get(
-                        "paralelo_workflow_forecast"
-                    )
-                    time_parallel_total_s = parallel_pipeline_timing.get("total_s")
-                    po = getattr(parallel_workflow, "order_", None)
-                    if po is not None:
-                        await log(f"Paralelo listo · {order_label('ARIMA', tuple(po))}")
-                    else:
-                        await log("Paralelo listo")
-                except Exception as e:
-                    logger.error("ARIMA parallel failed: %s", e)
-                    logger.error(traceback.format_exc())
-                    await log(short_error("Paralelo", e))
-
-                if parallel_forecast_results:
-                    runtime_msgs.extend(
-                        parallel_forecast_results.get("parallel_runtime_warnings") or []
-                    )
-
-                parallel_order_str = None
-                if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
-                    po = tuple(int(x) for x in parallel_workflow.order_)
-                    parallel_order_str = order_label("ARIMA", po)
-
-                t_seq0 = time.perf_counter()
-                try:
-                    with arima_run.step("secuencial_fit"):
-                        sequential_workflow = tslib_service.fit_sequential_arima(
-                            np.asarray(data, dtype=float),
-                            verbose=False,
-                            grid_mode="acf_pacf",
-                        )
-                    time_sequential_fit_s = float(time.perf_counter() - t_seq0)
-                    sequential_fit_step_timing = dict(
-                        getattr(sequential_workflow, "linear_timing_", None) or {}
-                    )
-                except Exception as e:
-                    logger.error("ARIMA sequential timing failed: %s", e)
-                    logger.error(traceback.format_exc())
-
-                await log("Ajuste tradicional…")
-
-                def _fit_traditional_arima():
-                    fitted = tslib_service.fit_pmdarima_auto_arima_linear(
-                        np.asarray(data, dtype=float),
-                        parallel_workflow=parallel_workflow,
-                    )
-                    fc = tslib_service.get_forecast(
-                        model=fitted,
-                        steps=forecast_steps,
-                        return_conf_int=include_conf,
-                    )
-                    return fitted, fc
-
-                with arima_run.step("tradicional_fit"):
-                    fit_out, w_fit = run_with_recorded_warnings(_fit_traditional_arima)
-                fitted_model, forecast_results = fit_out
-                linear_fit_step_timing = dict(
-                    getattr(fitted_model, "linear_timing_", None) or {}
-                )
-                time_linear_fit_s = linear_fit_step_timing.get("lineal_pmdarima_auto_arima_fit")
-                if time_linear_fit_s is None and linear_fit_step_timing.get("total_s") is not None:
-                    time_linear_fit_s = linear_fit_step_timing.get("total_s")
-                time_statsmodels_fit_s = None
-                runtime_msgs.extend(w_fit)
-
-                effective_order = fitted_model.order
-                await log(f"Tradicional listo · {order_label('ARIMA', effective_order)}")
-
-                with arima_run.step("tradicional_forecast"):
-                    pass
-                time_linear_forecast_s = None
-                if time_linear_fit_s is not None:
-                    time_linear_total_s = float(time_linear_fit_s)
-                arima_run_timing = arima_run.finish()
-                if parallel_order_str and parallel_order_str != order_label("ARIMA", effective_order):
-                    logger.info(
-                        "ARIMA order mismatch: parallel=%s traditional=%s",
-                        parallel_order_str,
-                        order_label("ARIMA", effective_order),
-                    )
-
-            elif model_type == "AR":
-                parallel_workflow = None
-                parallel_forecast_results = None
-                time_parallel_fit_s = None
-                await log("Ajuste paralelo (Spark)…")
-                try:
-                    t_par0 = time.perf_counter()
-                    parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
-                        data=data,
-                        model_type=model_type,
-                        order=placeholder_order,
-                        steps=forecast_steps,
-                        validation_report=quality_report,
-                    )
-                    time_parallel_fit_s = float(time.perf_counter() - t_par0)
-                    po = getattr(parallel_workflow, "order_", None)
-                    if po is not None:
-                        await log(f"Paralelo listo · AR({int(po[0])})")
-                    else:
-                        await log("Paralelo listo")
-                except Exception as e:
-                    logger.error("AR parallel failed: %s", e)
-                    logger.error(traceback.format_exc())
-                    await log(short_error("Paralelo", e))
-
-                if parallel_forecast_results:
-                    runtime_msgs.extend(
-                        parallel_forecast_results.get("parallel_runtime_warnings") or []
-                    )
-
-                if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
-                    po = parallel_workflow.order_
-                    sm_order = (int(po[0]), 0, 0)
-                elif order is not None and len(order) >= 1:
-                    sm_order = (int(order[0]), 0, 0)
-                else:
-                    sm_order = (1, 0, 0)
-                    runtime_msgs.append(
-                        "AR lineal: orden (1,0,0) por defecto (sin orden del workflow ni p manual)."
-                    )
-
-                await log("Ajuste lineal…")
-
-                t_lin0 = time.perf_counter()
-
-                def _fit_linear_ar_statsmodels():
-                    if parallel_workflow is not None and getattr(
-                        parallel_workflow, "working_data_", None
-                    ) is not None:
-                        return tslib_service.fit_statsmodels_ar_aligned_to_parallel_ar_workflow(
-                            parallel_workflow
-                        )
-                    return tslib_service.fit_statsmodels_arima(
-                        np.asarray(data, dtype=float), sm_order
-                    )
-
-                fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_ar_statsmodels)
-                time_linear_fit_s = float(time.perf_counter() - t_lin0)
-                time_statsmodels_fit_s = time_linear_fit_s
-                runtime_msgs.extend(w_fit)
-
-                effective_order = fitted_model.order
-                await log(f"Lineal listo · {order_label('ARIMA', effective_order)}")
-                await log("Generando pronóstico…")
-
-                forecast_results, w_fc = run_with_recorded_warnings(
-                    lambda: tslib_service.get_forecast(
-                        model=fitted_model,
-                        steps=forecast_steps,
-                        return_conf_int=include_conf,
-                    )
-                )
-                runtime_msgs.extend(w_fc)
-
-            elif model_type == "MA":
-                parallel_workflow = None
-                parallel_forecast_results = None
-                time_parallel_fit_s = None
-                await log("Ajuste paralelo (Spark)…")
-                try:
-                    t_par0 = time.perf_counter()
-                    parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
-                        data=data,
-                        model_type=model_type,
-                        order=placeholder_order,
-                        steps=forecast_steps,
-                        validation_report=quality_report,
-                    )
-                    time_parallel_fit_s = float(time.perf_counter() - t_par0)
-                    qo = getattr(parallel_workflow, "order_", None)
-                    if qo is not None:
-                        await log(f"Paralelo listo · MA({int(qo[0])})")
-                    else:
-                        await log("Paralelo listo")
-                except Exception as e:
-                    logger.error("MA parallel failed: %s", e)
-                    logger.error(traceback.format_exc())
-                    await log(short_error("Paralelo", e))
-
-                if parallel_forecast_results:
-                    runtime_msgs.extend(
-                        parallel_forecast_results.get("parallel_runtime_warnings") or []
-                    )
-
-                if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
-                    qo = parallel_workflow.order_
-                    sm_order = (0, 0, int(qo[0]))
-                elif order is not None and len(order) >= 1:
-                    sm_order = (0, 0, int(order[0]))
-                else:
-                    sm_order = (0, 0, 1)
-                    runtime_msgs.append(
-                        "MA lineal: orden (0,0,1) por defecto (sin orden del workflow ni q manual)."
-                    )
-
-                await log("Ajuste lineal…")
-
-                t_lin0 = time.perf_counter()
-
-                def _fit_linear_ma_statsmodels():
-                    if parallel_workflow is not None and getattr(
-                        parallel_workflow, "working_data_", None
-                    ) is not None:
-                        return tslib_service.fit_statsmodels_ma_aligned_to_parallel_ma_workflow(
-                            parallel_workflow
-                        )
-                    return tslib_service.fit_statsmodels_arima(
-                        np.asarray(data, dtype=float), sm_order
-                    )
-
-                fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_ma_statsmodels)
-                time_linear_fit_s = float(time.perf_counter() - t_lin0)
-                time_statsmodels_fit_s = time_linear_fit_s
-                runtime_msgs.extend(w_fit)
-
-                effective_order = fitted_model.order
-                await log(f"Lineal listo · {order_label('ARIMA', effective_order)}")
-                await log("Generando pronóstico…")
-
-                forecast_results, w_fc = run_with_recorded_warnings(
-                    lambda: tslib_service.get_forecast(
-                        model=fitted_model,
-                        steps=forecast_steps,
-                        return_conf_int=include_conf,
-                    )
-                )
-                runtime_msgs.extend(w_fc)
-
-            elif model_type == "ARMA":
-                parallel_workflow = None
-                parallel_forecast_results = None
-                time_parallel_fit_s = None
-                await log("Ajuste paralelo (Spark)…")
-                try:
-                    t_par0 = time.perf_counter()
-                    parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
-                        data=data,
-                        model_type=model_type,
-                        order=placeholder_order,
-                        steps=forecast_steps,
-                        validation_report=quality_report,
-                    )
-                    time_parallel_fit_s = float(time.perf_counter() - t_par0)
-                    po = getattr(parallel_workflow, "order_", None)
-                    if po is not None:
-                        await log(f"Paralelo listo · ARMA({int(po[0])},{int(po[1])})")
-                    else:
-                        await log("Paralelo listo")
-                except Exception as e:
-                    logger.error("ARMA parallel failed: %s", e)
-                    logger.error(traceback.format_exc())
-                    await log(short_error("Paralelo", e))
-
-                if parallel_forecast_results:
-                    runtime_msgs.extend(
-                        parallel_forecast_results.get("parallel_runtime_warnings") or []
-                    )
-
-                if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
-                    po = parallel_workflow.order_
-                    sm_order = (int(po[0]), 0, int(po[1]))
-                elif order is not None and len(order) >= 2:
-                    sm_order = (int(order[0]), 0, int(order[1]))
-                else:
-                    sm_order = (1, 0, 1)
-                    runtime_msgs.append(
-                        "ARMA lineal: orden (1,0,1) por defecto (sin orden del workflow ni p,q manual)."
-                    )
-
-                await log("Ajuste lineal…")
-
-                t_lin0 = time.perf_counter()
-
-                def _fit_linear_arma_statsmodels():
-                    if parallel_workflow is not None and getattr(
-                        parallel_workflow, "working_data_", None
-                    ) is not None:
-                        return tslib_service.fit_statsmodels_arma_aligned_to_parallel_arma_workflow(
-                            parallel_workflow
-                        )
-                    return tslib_service.fit_statsmodels_arima(
-                        np.asarray(data, dtype=float), sm_order
-                    )
-
-                fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_arma_statsmodels)
-                time_linear_fit_s = float(time.perf_counter() - t_lin0)
-                time_statsmodels_fit_s = time_linear_fit_s
-                runtime_msgs.extend(w_fit)
-
-                effective_order = fitted_model.order
-                await log(f"Lineal listo · {order_label('ARIMA', effective_order)}")
-                await log("Generando pronóstico…")
-
-                forecast_results, w_fc = run_with_recorded_warnings(
-                    lambda: tslib_service.get_forecast(
-                        model=fitted_model,
-                        steps=forecast_steps,
-                        return_conf_int=include_conf,
-                    )
-                )
-                runtime_msgs.extend(w_fc)
-
-            else:
-                await log("Ajuste del modelo…")
-                t_lin0 = time.perf_counter()
-                fitted_model, w_fit = run_with_recorded_warnings(
-                    lambda: tslib_service.fit_model(
-                        data=data,
-                        model_type=model_type,
-                        order=placeholder_order,
-                        auto_select=auto_select,
-                        validation_report=quality_report,
-                    )
-                )
-                time_linear_fit_s = float(time.perf_counter() - t_lin0)
-                runtime_msgs.extend(w_fit)
-
-                time_statsmodels_fit_s = None
-
+                sequential_fit_step_timing: Dict[str, float] = {}
                 effective_order = None
-                if hasattr(fitted_model, "order"):
+                new_state = state.copy()
+                reset_exec_log(app_state)
+                await log("Iniciando análisis…")
+                await log(f"Modelo: {model_type} · {len(data)} observaciones")
+                if not auto_select and order is not None:
+                    await log(f"Orden manual · {order_label(model_type, order)}")
+                new_state = app_state.get().copy()
+                new_state["auto_select"] = auto_select
+                new_state["model_config"] = {"order": order}
+                new_state["runtime_warnings"] = []
+                app_state.set(new_state)
+
+                def _spark_placeholder_order(mt: str, ord_: Optional[Tuple[int, ...]]) -> Tuple[int, ...]:
+                    if ord_ is not None:
+                        return ord_
+                    if mt in ["AR", "MA"]:
+                        return (1,)
+                    if mt == "ARMA":
+                        return (1, 1)
+                    if mt == "SARIMA":
+                        return (1, 1, 1, 1, 1, 1, 12)
+                    return (1, 1, 1)
+
+                placeholder_order = _spark_placeholder_order(model_type, order)
+
+                if model_type == "SARIMA":
+                    parallel_workflow = None
+                    parallel_forecast_results = None
+                    time_parallel_fit_s = None
+                    await log("Ajuste paralelo (Spark)…")
+                    try:
+                        t_par0 = time.perf_counter()
+                        parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
+                            data=data,
+                            model_type=model_type,
+                            order=placeholder_order,
+                            steps=forecast_steps,
+                            validation_report=quality_report,
+                        )
+                        time_parallel_fit_s = float(time.perf_counter() - t_par0)
+                        po = getattr(parallel_workflow, "order_", None)
+                        if po is not None:
+                            await log(f"Paralelo listo · {order_label('SARIMA', tuple(po))}")
+                        else:
+                            await log("Paralelo listo")
+                    except Exception as e:
+                        logger.error("SARIMA parallel failed: %s", e)
+                        logger.error(traceback.format_exc())
+                        await log(short_error("Paralelo", e))
+
+                    if parallel_forecast_results:
+                        runtime_msgs.extend(
+                            parallel_forecast_results.get("parallel_runtime_warnings") or []
+                        )
+
+                    if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
+                        sm_order = tuple(int(x) for x in parallel_workflow.order_)
+                    elif order is not None and len(order) == 7:
+                        sm_order = tuple(int(x) for x in order)
+                    else:
+                        sm_order = (1, 1, 1, 1, 1, 1, 12)
+                        runtime_msgs.append(
+                            "SARIMA lineal: orden (1,1,1)x(1,1,1)_12 por defecto (sin orden del workflow ni manual completo)."
+                        )
+
+                    await log("Ajuste lineal…")
+
+                    t_lin0 = time.perf_counter()
+
+                    def _fit_linear_sarima():
+                        if parallel_workflow is not None and getattr(
+                            parallel_workflow, "working_data_", None
+                        ) is not None:
+                            return tslib_service.fit_sarima_aligned_to_parallel_workflow(
+                                parallel_workflow
+                            )
+                        return tslib_service.fit_model(
+                            data=np.asarray(data, dtype=float),
+                            model_type="SARIMA",
+                            order=sm_order,
+                            auto_select=False,
+                        )
+
+                    fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_sarima)
+                    time_linear_fit_s = float(time.perf_counter() - t_lin0)
+                    time_statsmodels_fit_s = None
+                    runtime_msgs.extend(w_fit)
+
+                    effective_order = getattr(fitted_model, "order", sm_order)
+                    await log(f"Lineal listo · {order_label('SARIMA', effective_order)}")
+
+                    await log("Generando pronóstico…")
+
+                    forecast_results, w_fc = run_with_recorded_warnings(
+                        lambda: tslib_service.get_forecast(
+                            model=fitted_model,
+                            steps=forecast_steps,
+                            return_conf_int=include_conf,
+                        )
+                    )
+                    runtime_msgs.extend(w_fc)
+
+                elif model_type == "ARIMA":
+                    from tslib.utils.timing_tracker import TimingTracker
+
+                    parallel_workflow = None
+                    parallel_forecast_results = None
+                    time_parallel_fit_s = None
+                    time_parallel_forecast_s = None
+                    time_parallel_total_s = None
+                    time_sequential_fit_s = None
+                    sequential_fit_step_timing = {}
+                    time_linear_forecast_s = None
+                    time_linear_total_s = None
+                    time_linear_fit_s = None
+                    time_statsmodels_fit_s = None
+                    parallel_pipeline_timing: Dict[str, float] = {}
+                    parallel_workflow_step_timing: Dict[str, float] = {}
+                    linear_pipeline_timing: Dict[str, float] = {}
+                    linear_fit_step_timing: Dict[str, float] = {}
+                    arima_run_timing: Dict[str, float] = {}
+                    forecast_results = None
+                    fitted_model = None
+
+                    arima_run = TimingTracker("arima_completo_app")
+                    arima_run.start()
+
+                    arima_fixed = (
+                        tuple(int(x) for x in order)
+                        if not auto_select and order is not None and len(order) == 3
+                        else None
+                    )
+                    await log("Ajuste paralelo (Spark)…")
+                    try:
+                        with arima_run.step("paralelo_pipeline"):
+                            parallel_workflow, parallel_forecast_results = (
+                                tslib_service.fit_parallel_model_spark(
+                                    data=data,
+                                    model_type=model_type,
+                                    order=placeholder_order,
+                                    steps=forecast_steps,
+                                    validation_report=quality_report,
+                                    fixed_order=arima_fixed,
+                                )
+                            )
+                        parallel_pipeline_timing = dict(
+                            getattr(parallel_workflow, "pipeline_timing_", None) or {}
+                        )
+                        parallel_workflow_step_timing = dict(
+                            getattr(parallel_workflow, "workflow_step_timing_", None)
+                            or tslib_service.get_workflow_spark_timing(parallel_workflow)
+                        )
+                        time_parallel_fit_s = parallel_pipeline_timing.get("paralelo_workflow_fit")
+                        time_parallel_forecast_s = parallel_pipeline_timing.get(
+                            "paralelo_workflow_forecast"
+                        )
+                        time_parallel_total_s = parallel_pipeline_timing.get("total_s")
+                        po = getattr(parallel_workflow, "order_", None)
+                        if po is not None:
+                            await log(f"Paralelo listo · {order_label('ARIMA', tuple(po))}")
+                        else:
+                            await log("Paralelo listo")
+                    except Exception as e:
+                        logger.error("ARIMA parallel failed: %s", e)
+                        logger.error(traceback.format_exc())
+                        await log(short_error("Paralelo", e))
+
+                    if parallel_forecast_results:
+                        runtime_msgs.extend(
+                            parallel_forecast_results.get("parallel_runtime_warnings") or []
+                        )
+
+                    parallel_order_str = None
+                    if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
+                        po = tuple(int(x) for x in parallel_workflow.order_)
+                        parallel_order_str = order_label("ARIMA", po)
+
+                    t_seq0 = time.perf_counter()
+                    try:
+                        with arima_run.step("secuencial_fit"):
+                            sequential_workflow = tslib_service.fit_sequential_arima(
+                                np.asarray(data, dtype=float),
+                                verbose=False,
+                                grid_mode="acf_pacf",
+                            )
+                        time_sequential_fit_s = float(time.perf_counter() - t_seq0)
+                        sequential_fit_step_timing = dict(
+                            getattr(sequential_workflow, "linear_timing_", None) or {}
+                        )
+                    except Exception as e:
+                        logger.error("ARIMA sequential timing failed: %s", e)
+                        logger.error(traceback.format_exc())
+
+                    await log("Ajuste tradicional…")
+
+                    def _fit_traditional_arima():
+                        if not auto_select and order is not None and len(order) == 3:
+                            manual = (int(order[0]), int(order[1]), int(order[2]))
+                            if parallel_workflow is not None and getattr(
+                                parallel_workflow, "working_data_", None
+                            ) is not None:
+                                fitted = tslib_service.fit_statsmodels_arima_aligned_to_workflow(
+                                    parallel_workflow
+                                )
+                            else:
+                                fitted = tslib_service.fit_statsmodels_arima(
+                                    np.asarray(data, dtype=float),
+                                    manual,
+                                )
+                        else:
+                            fitted = tslib_service.fit_pmdarima_auto_arima_linear(
+                                np.asarray(data, dtype=float),
+                                parallel_workflow=parallel_workflow,
+                            )
+                        fc = tslib_service.get_forecast(
+                            model=fitted,
+                            steps=forecast_steps,
+                            return_conf_int=include_conf,
+                        )
+                        return fitted, fc
+
+                    with arima_run.step("tradicional_fit"):
+                        fit_out, w_fit = run_with_recorded_warnings(_fit_traditional_arima)
+                    fitted_model, forecast_results = fit_out
+                    linear_fit_step_timing = dict(
+                        getattr(fitted_model, "linear_timing_", None) or {}
+                    )
+                    time_linear_fit_s = linear_fit_step_timing.get("lineal_pmdarima_auto_arima_fit")
+                    if time_linear_fit_s is None and linear_fit_step_timing.get("total_s") is not None:
+                        time_linear_fit_s = linear_fit_step_timing.get("total_s")
+                    time_statsmodels_fit_s = None
+                    runtime_msgs.extend(w_fit)
+
                     effective_order = fitted_model.order
-                    await log(f"Modelo listo · {order_label(model_type, effective_order)}")
+                    await log(f"Tradicional listo · {order_label('ARIMA', effective_order)}")
 
-                await log("Generando pronóstico…")
+                    with arima_run.step("tradicional_forecast"):
+                        pass
+                    time_linear_forecast_s = None
+                    if time_linear_fit_s is not None:
+                        time_linear_total_s = float(time_linear_fit_s)
+                    arima_run_timing = arima_run.finish()
+                    if parallel_order_str and parallel_order_str != order_label("ARIMA", effective_order):
+                        logger.info(
+                            "ARIMA order mismatch: parallel=%s traditional=%s",
+                            parallel_order_str,
+                            order_label("ARIMA", effective_order),
+                        )
 
-                forecast_results, w_fc = run_with_recorded_warnings(
-                    lambda: tslib_service.get_forecast(
-                        model=fitted_model,
-                        steps=forecast_steps,
-                        return_conf_int=include_conf,
+                elif model_type == "AR":
+                    parallel_workflow = None
+                    parallel_forecast_results = None
+                    time_parallel_fit_s = None
+                    await log("Ajuste paralelo (Spark)…")
+                    try:
+                        t_par0 = time.perf_counter()
+                        parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
+                            data=data,
+                            model_type=model_type,
+                            order=placeholder_order,
+                            steps=forecast_steps,
+                            validation_report=quality_report,
+                        )
+                        time_parallel_fit_s = float(time.perf_counter() - t_par0)
+                        po = getattr(parallel_workflow, "order_", None)
+                        if po is not None:
+                            await log(f"Paralelo listo · AR({int(po[0])})")
+                        else:
+                            await log("Paralelo listo")
+                    except Exception as e:
+                        logger.error("AR parallel failed: %s", e)
+                        logger.error(traceback.format_exc())
+                        await log(short_error("Paralelo", e))
+
+                    if parallel_forecast_results:
+                        runtime_msgs.extend(
+                            parallel_forecast_results.get("parallel_runtime_warnings") or []
+                        )
+
+                    if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
+                        po = parallel_workflow.order_
+                        sm_order = (int(po[0]), 0, 0)
+                    elif order is not None and len(order) >= 1:
+                        sm_order = (int(order[0]), 0, 0)
+                    else:
+                        sm_order = (1, 0, 0)
+                        runtime_msgs.append(
+                            "AR lineal: orden (1,0,0) por defecto (sin orden del workflow ni p manual)."
+                        )
+
+                    await log("Ajuste lineal…")
+
+                    t_lin0 = time.perf_counter()
+
+                    def _fit_linear_ar_statsmodels():
+                        if parallel_workflow is not None and getattr(
+                            parallel_workflow, "working_data_", None
+                        ) is not None:
+                            return tslib_service.fit_statsmodels_ar_aligned_to_parallel_ar_workflow(
+                                parallel_workflow
+                            )
+                        return tslib_service.fit_statsmodels_arima(
+                            np.asarray(data, dtype=float), sm_order
+                        )
+
+                    fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_ar_statsmodels)
+                    time_linear_fit_s = float(time.perf_counter() - t_lin0)
+                    time_statsmodels_fit_s = time_linear_fit_s
+                    runtime_msgs.extend(w_fit)
+
+                    effective_order = fitted_model.order
+                    await log(f"Lineal listo · {order_label('ARIMA', effective_order)}")
+                    await log("Generando pronóstico…")
+
+                    forecast_results, w_fc = run_with_recorded_warnings(
+                        lambda: tslib_service.get_forecast(
+                            model=fitted_model,
+                            steps=forecast_steps,
+                            return_conf_int=include_conf,
+                        )
                     )
-                )
-                runtime_msgs.extend(w_fc)
+                    runtime_msgs.extend(w_fc)
 
-                parallel_workflow = None
-                parallel_forecast_results = None
-                await log("Ajuste paralelo (Spark)…")
-                time_parallel_fit_s = None
-                try:
-                    t_par0 = time.perf_counter()
-                    parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
-                        data=data,
-                        model_type=model_type,
-                        order=placeholder_order,
-                        steps=forecast_steps,
-                        validation_report=quality_report,
+                elif model_type == "MA":
+                    parallel_workflow = None
+                    parallel_forecast_results = None
+                    time_parallel_fit_s = None
+                    await log("Ajuste paralelo (Spark)…")
+                    try:
+                        t_par0 = time.perf_counter()
+                        parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
+                            data=data,
+                            model_type=model_type,
+                            order=placeholder_order,
+                            steps=forecast_steps,
+                            validation_report=quality_report,
+                        )
+                        time_parallel_fit_s = float(time.perf_counter() - t_par0)
+                        qo = getattr(parallel_workflow, "order_", None)
+                        if qo is not None:
+                            await log(f"Paralelo listo · MA({int(qo[0])})")
+                        else:
+                            await log("Paralelo listo")
+                    except Exception as e:
+                        logger.error("MA parallel failed: %s", e)
+                        logger.error(traceback.format_exc())
+                        await log(short_error("Paralelo", e))
+
+                    if parallel_forecast_results:
+                        runtime_msgs.extend(
+                            parallel_forecast_results.get("parallel_runtime_warnings") or []
+                        )
+
+                    if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
+                        qo = parallel_workflow.order_
+                        sm_order = (0, 0, int(qo[0]))
+                    elif order is not None and len(order) >= 1:
+                        sm_order = (0, 0, int(order[0]))
+                    else:
+                        sm_order = (0, 0, 1)
+                        runtime_msgs.append(
+                            "MA lineal: orden (0,0,1) por defecto (sin orden del workflow ni q manual)."
+                        )
+
+                    await log("Ajuste lineal…")
+
+                    t_lin0 = time.perf_counter()
+
+                    def _fit_linear_ma_statsmodels():
+                        if parallel_workflow is not None and getattr(
+                            parallel_workflow, "working_data_", None
+                        ) is not None:
+                            return tslib_service.fit_statsmodels_ma_aligned_to_parallel_ma_workflow(
+                                parallel_workflow
+                            )
+                        return tslib_service.fit_statsmodels_arima(
+                            np.asarray(data, dtype=float), sm_order
+                        )
+
+                    fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_ma_statsmodels)
+                    time_linear_fit_s = float(time.perf_counter() - t_lin0)
+                    time_statsmodels_fit_s = time_linear_fit_s
+                    runtime_msgs.extend(w_fit)
+
+                    effective_order = fitted_model.order
+                    await log(f"Lineal listo · {order_label('ARIMA', effective_order)}")
+                    await log("Generando pronóstico…")
+
+                    forecast_results, w_fc = run_with_recorded_warnings(
+                        lambda: tslib_service.get_forecast(
+                            model=fitted_model,
+                            steps=forecast_steps,
+                            return_conf_int=include_conf,
+                        )
                     )
-                    time_parallel_fit_s = float(time.perf_counter() - t_par0)
-                    await log("Paralelo listo")
-                except Exception as e:
-                    logger.error("Parallel fit failed: %s", e)
-                    logger.error(traceback.format_exc())
-                    await log(short_error("Paralelo", e))
+                    runtime_msgs.extend(w_fc)
 
-                if parallel_forecast_results:
-                    runtime_msgs.extend(
-                        parallel_forecast_results.get("parallel_runtime_warnings") or []
+                elif model_type == "ARMA":
+                    parallel_workflow = None
+                    parallel_forecast_results = None
+                    time_parallel_fit_s = None
+                    await log("Ajuste paralelo (Spark)…")
+                    try:
+                        t_par0 = time.perf_counter()
+                        parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
+                            data=data,
+                            model_type=model_type,
+                            order=placeholder_order,
+                            steps=forecast_steps,
+                            validation_report=quality_report,
+                        )
+                        time_parallel_fit_s = float(time.perf_counter() - t_par0)
+                        po = getattr(parallel_workflow, "order_", None)
+                        if po is not None:
+                            await log(f"Paralelo listo · ARMA({int(po[0])},{int(po[1])})")
+                        else:
+                            await log("Paralelo listo")
+                    except Exception as e:
+                        logger.error("ARMA parallel failed: %s", e)
+                        logger.error(traceback.format_exc())
+                        await log(short_error("Paralelo", e))
+
+                    if parallel_forecast_results:
+                        runtime_msgs.extend(
+                            parallel_forecast_results.get("parallel_runtime_warnings") or []
+                        )
+
+                    if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
+                        po = parallel_workflow.order_
+                        sm_order = (int(po[0]), 0, int(po[1]))
+                    elif order is not None and len(order) >= 2:
+                        sm_order = (int(order[0]), 0, int(order[1]))
+                    else:
+                        sm_order = (1, 0, 1)
+                        runtime_msgs.append(
+                            "ARMA lineal: orden (1,0,1) por defecto (sin orden del workflow ni p,q manual)."
+                        )
+
+                    await log("Ajuste lineal…")
+
+                    t_lin0 = time.perf_counter()
+
+                    def _fit_linear_arma_statsmodels():
+                        if parallel_workflow is not None and getattr(
+                            parallel_workflow, "working_data_", None
+                        ) is not None:
+                            return tslib_service.fit_statsmodels_arma_aligned_to_parallel_arma_workflow(
+                                parallel_workflow
+                            )
+                        return tslib_service.fit_statsmodels_arima(
+                            np.asarray(data, dtype=float), sm_order
+                        )
+
+                    fitted_model, w_fit = run_with_recorded_warnings(_fit_linear_arma_statsmodels)
+                    time_linear_fit_s = float(time.perf_counter() - t_lin0)
+                    time_statsmodels_fit_s = time_linear_fit_s
+                    runtime_msgs.extend(w_fit)
+
+                    effective_order = fitted_model.order
+                    await log(f"Lineal listo · {order_label('ARIMA', effective_order)}")
+                    await log("Generando pronóstico…")
+
+                    forecast_results, w_fc = run_with_recorded_warnings(
+                        lambda: tslib_service.get_forecast(
+                            model=fitted_model,
+                            steps=forecast_steps,
+                            return_conf_int=include_conf,
+                        )
                     )
-            runtime_msgs = list(dict.fromkeys(runtime_msgs))
+                    runtime_msgs.extend(w_fc)
 
-            # Update state with results
-            new_state = app_state.get().copy()
-            new_state["fitted_model"] = fitted_model
-            new_state["forecast_results"] = forecast_results
-            new_state["parallel_workflow"] = parallel_workflow
-            new_state["sequential_workflow"] = sequential_workflow if model_type == "ARIMA" else None
-            new_state["parallel_forecast_results"] = parallel_forecast_results
-            new_state["runtime_warnings"] = runtime_msgs
-            linear_fc = forecast_results.get("forecast", []) if forecast_results else []
-            parallel_fc = parallel_forecast_results.get("forecast", []) if parallel_forecast_results else []
-            forecast_comparison = tslib_service.compare_forecasts(linear_fc, parallel_fc)
-            spark_timing_meta: Dict[str, Any] = {}
-            if parallel_workflow is not None:
-                spark_timing_meta = tslib_service.get_workflow_spark_timing(parallel_workflow)
-            exec_meta: Dict[str, Any] = {
-                "effective_order": effective_order,
-                "parallel_backend": getattr(parallel_workflow, "backend_", None) if parallel_workflow else None,
-                "forecast_comparison": forecast_comparison,
-                "runtime_warnings": runtime_msgs,
-                "time_linear_fit_s": time_linear_fit_s,
-                "time_parallel_fit_s": time_parallel_fit_s,
-                "time_statsmodels_fit_s": time_statsmodels_fit_s,
-                "spark_timing": spark_timing_meta,
-            }
-            if model_type == "ARIMA" and fitted_model is not None:
-                exec_meta["linear_backend"] = getattr(fitted_model, "backend_", "pmdarima")
-                sb = getattr(fitted_model, "search_bounds", None)
-                if sb:
-                    exec_meta["linear_search_bounds"] = sb
-                if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
-                    exec_meta["parallel_order"] = tuple(int(x) for x in parallel_workflow.order_)
-                if sequential_workflow is not None and getattr(sequential_workflow, "order", None) is not None:
-                    exec_meta["sequential_order"] = tuple(int(x) for x in sequential_workflow.order)
-                exec_meta["time_sequential_fit_s"] = time_sequential_fit_s
-                exec_meta["time_parallel_forecast_s"] = time_parallel_forecast_s
-                exec_meta["time_parallel_total_s"] = time_parallel_total_s
-                exec_meta["time_linear_forecast_s"] = time_linear_forecast_s
-                exec_meta["time_linear_total_s"] = time_linear_total_s
-                exec_meta["error_metrics_traditional"] = tslib_service.get_residual_error_metrics(
-                    fitted_model
-                )
+                else:
+                    await log("Ajuste del modelo…")
+                    t_lin0 = time.perf_counter()
+                    fitted_model, w_fit = run_with_recorded_warnings(
+                        lambda: tslib_service.fit_model(
+                            data=data,
+                            model_type=model_type,
+                            order=placeholder_order,
+                            auto_select=auto_select,
+                            validation_report=quality_report,
+                        )
+                    )
+                    time_linear_fit_s = float(time.perf_counter() - t_lin0)
+                    runtime_msgs.extend(w_fit)
+
+                    time_statsmodels_fit_s = None
+
+                    effective_order = None
+                    if hasattr(fitted_model, "order"):
+                        effective_order = fitted_model.order
+                        await log(f"Modelo listo · {order_label(model_type, effective_order)}")
+
+                    await log("Generando pronóstico…")
+
+                    forecast_results, w_fc = run_with_recorded_warnings(
+                        lambda: tslib_service.get_forecast(
+                            model=fitted_model,
+                            steps=forecast_steps,
+                            return_conf_int=include_conf,
+                        )
+                    )
+                    runtime_msgs.extend(w_fc)
+
+                    parallel_workflow = None
+                    parallel_forecast_results = None
+                    await log("Ajuste paralelo (Spark)…")
+                    time_parallel_fit_s = None
+                    try:
+                        t_par0 = time.perf_counter()
+                        parallel_workflow, parallel_forecast_results = tslib_service.fit_parallel_model_spark(
+                            data=data,
+                            model_type=model_type,
+                            order=placeholder_order,
+                            steps=forecast_steps,
+                            validation_report=quality_report,
+                        )
+                        time_parallel_fit_s = float(time.perf_counter() - t_par0)
+                        await log("Paralelo listo")
+                    except Exception as e:
+                        logger.error("Parallel fit failed: %s", e)
+                        logger.error(traceback.format_exc())
+                        await log(short_error("Paralelo", e))
+
+                    if parallel_forecast_results:
+                        runtime_msgs.extend(
+                            parallel_forecast_results.get("parallel_runtime_warnings") or []
+                        )
+                runtime_msgs = list(dict.fromkeys(runtime_msgs))
+
+                # Update state with results
+                new_state = app_state.get().copy()
+                new_state["fitted_model"] = fitted_model
+                new_state["forecast_results"] = forecast_results
+                new_state["parallel_workflow"] = parallel_workflow
+                new_state["sequential_workflow"] = sequential_workflow if model_type == "ARIMA" else None
+                new_state["parallel_forecast_results"] = parallel_forecast_results
+                new_state["runtime_warnings"] = runtime_msgs
+                linear_fc = forecast_results.get("forecast", []) if forecast_results else []
+                parallel_fc = parallel_forecast_results.get("forecast", []) if parallel_forecast_results else []
+                forecast_comparison = tslib_service.compare_forecasts(linear_fc, parallel_fc)
+                spark_timing_meta: Dict[str, Any] = {}
                 if parallel_workflow is not None:
-                    exec_meta["error_metrics_parallel"] = tslib_service.get_parallel_backtest_metrics(
-                        parallel_workflow
-                    )
-                exec_meta["arima_timing"] = {
-                    "parallel_pipeline": parallel_pipeline_timing,
-                    "parallel_workflow_steps": parallel_workflow_step_timing,
-                    "sequential_fit_steps": sequential_fit_step_timing,
-                    "traditional_fit_steps": linear_fit_step_timing,
-                    "arima_run_app": arima_run_timing,
+                    spark_timing_meta = tslib_service.get_workflow_spark_timing(parallel_workflow)
+                exec_meta: Dict[str, Any] = {
+                    "effective_order": effective_order,
+                    "parallel_backend": getattr(parallel_workflow, "backend_", None) if parallel_workflow else None,
+                    "forecast_comparison": forecast_comparison,
+                    "runtime_warnings": runtime_msgs,
+                    "time_linear_fit_s": time_linear_fit_s,
+                    "time_parallel_fit_s": time_parallel_fit_s,
+                    "time_statsmodels_fit_s": time_statsmodels_fit_s,
+                    "spark_timing": spark_timing_meta,
                 }
-            new_state["execution_metadata"] = exec_meta
-            new_state["last_modeling_value_vector"] = modeling_vector_for_ui
-            new_state["analysis_complete"] = True
-            app_state.set(new_state)
-            await log("Análisis completado")
+                if model_type == "ARIMA" and fitted_model is not None:
+                    exec_meta["linear_backend"] = getattr(fitted_model, "backend_", "pmdarima")
+                    sb = getattr(fitted_model, "search_bounds", None)
+                    if sb:
+                        exec_meta["linear_search_bounds"] = sb
+                    if parallel_workflow is not None and getattr(parallel_workflow, "order_", None) is not None:
+                        exec_meta["parallel_order"] = tuple(int(x) for x in parallel_workflow.order_)
+                    if sequential_workflow is not None and getattr(sequential_workflow, "order", None) is not None:
+                        exec_meta["sequential_order"] = tuple(int(x) for x in sequential_workflow.order)
+                    exec_meta["time_sequential_fit_s"] = time_sequential_fit_s
+                    exec_meta["time_parallel_forecast_s"] = time_parallel_forecast_s
+                    exec_meta["time_parallel_total_s"] = time_parallel_total_s
+                    exec_meta["time_linear_forecast_s"] = time_linear_forecast_s
+                    exec_meta["time_linear_total_s"] = time_linear_total_s
+                    exec_meta["error_metrics_traditional"] = tslib_service.get_residual_error_metrics(
+                        fitted_model
+                    )
+                    if parallel_workflow is not None:
+                        exec_meta["error_metrics_parallel"] = tslib_service.get_parallel_backtest_metrics(
+                            parallel_workflow
+                        )
+                    exec_meta["arima_timing"] = {
+                        "parallel_pipeline": parallel_pipeline_timing,
+                        "parallel_workflow_steps": parallel_workflow_step_timing,
+                        "sequential_fit_steps": sequential_fit_step_timing,
+                        "traditional_fit_steps": linear_fit_step_timing,
+                        "arima_run_app": arima_run_timing,
+                    }
+                new_state["execution_metadata"] = exec_meta
+                new_state["last_modeling_value_vector"] = modeling_vector_for_ui
+                new_state["analysis_complete"] = True
+                app_state.set(new_state)
+                await log("Análisis completado")
             
-            ui.notification_show(
-                "✓ Análisis completado exitosamente",
-                type="message",
-                duration=3
-            )
-            
+                ui.notification_show(
+                    "✓ Análisis completado exitosamente",
+                    type="message",
+                    duration=3
+                )
+
         except Exception as e:
             logger.error("Execution failed: %s", e)
             logger.error(traceback.format_exc())
