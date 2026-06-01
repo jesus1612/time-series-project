@@ -21,7 +21,7 @@ class ARProcess(TimeSeriesModel):
     where ε_t ~ N(0, σ²) and φ₁, φ₂, ..., φₚ are AR parameters.
     """
     
-    def __init__(self, order: int, trend: str = 'c', n_jobs: int = -1,
+    def __init__(self, order: int, trend: str = 'c', n_jobs: int = 1,
                  random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize AR process
@@ -33,7 +33,8 @@ class ARProcess(TimeSeriesModel):
         trend : str
             'c' (constant), 'nc' (no constant)
         n_jobs : int
-            Number of parallel jobs (-1 = all cores, 1 = no parallelization)
+            Thread workers for optional ACF/PACF/MLE init pools (default 1).
+            SciPy ``minimize`` is always single-threaded.
         """
         super().__init__()
         self.order = order
@@ -246,7 +247,7 @@ class MAProcess(TimeSeriesModel):
     where ε_t ~ N(0, σ²) and θ₁, θ₂, ..., θ_q are MA parameters.
     """
     
-    def __init__(self, order: int, n_jobs: int = -1,
+    def __init__(self, order: int, n_jobs: int = 1,
                  random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize MA process
@@ -256,7 +257,8 @@ class MAProcess(TimeSeriesModel):
         order : int
             MA order (q)
         n_jobs : int
-            Number of parallel jobs (-1 = all cores, 1 = no parallelization)
+            Thread workers for optional ACF/PACF/MLE init pools (default 1).
+            SciPy ``minimize`` is always single-threaded.
         """
         super().__init__()
         self.order = order
@@ -431,7 +433,7 @@ class ARMAProcess(TimeSeriesModel):
     Combines AR and MA components.
     """
     
-    def __init__(self, ar_order: int, ma_order: int, trend: str = 'c', n_jobs: int = -1,
+    def __init__(self, ar_order: int, ma_order: int, trend: str = 'c', n_jobs: int = 1,
                  random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize ARMA process
@@ -445,7 +447,8 @@ class ARMAProcess(TimeSeriesModel):
         trend : str
             'c' (constant), 'nc' (no constant)
         n_jobs : int
-            Number of parallel jobs (-1 = all cores, 1 = no parallelization)
+            Thread workers for optional ACF/PACF/MLE init pools (default 1).
+            SciPy ``minimize`` is always single-threaded.
         """
         super().__init__()
         self.ar_order = ar_order
@@ -700,7 +703,7 @@ class ARIMAProcess(ARMAProcess):
     """
     
     def __init__(self, ar_order: int, diff_order: int, ma_order: int, trend: str = 'c',
-                 n_jobs: int = -1, random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
+                 n_jobs: int = 1, random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize ARIMA process
         
@@ -715,7 +718,8 @@ class ARIMAProcess(ARMAProcess):
         trend : str
             'c' (constant), 'nc' (no constant)
         n_jobs : int
-            Number of parallel jobs (-1 = all cores, 1 = no parallelization)
+            Thread workers for optional ACF/PACF/MLE init pools (default 1).
+            SciPy ``minimize`` is always single-threaded.
         """
         super().__init__(ar_order, ma_order, trend, n_jobs=n_jobs, random_seed=random_seed)
         self.diff_order = diff_order

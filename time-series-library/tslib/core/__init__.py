@@ -11,9 +11,9 @@ libraries:
 - ``optimization``: Maximum Likelihood Estimation (MLE) optimizer
 - ``base``:         Abstract base classes shared across the library
 
-Spark-based variants (SparkACFCalculator, etc.) live in tslib.spark and
-require PySpark — they are intentionally excluded here so that the core
-package remains importable in environments without PySpark.
+Parallel model workflows live in ``tslib.spark`` and require PySpark — they are
+intentionally excluded here so that the core package remains importable in
+environments without PySpark.
 """
 
 from .arima import ARProcess, MAProcess, ARMAProcess, ARIMAProcess

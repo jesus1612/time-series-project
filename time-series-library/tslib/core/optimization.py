@@ -30,7 +30,7 @@ class MLEOptimizer(BaseEstimator):
                  max_iterations: int = 1000,
                  tolerance: float = 1e-6,
                  bounds: Optional[Dict[str, Tuple[float, float]]] = None,
-                 n_jobs: int = -1,
+                 n_jobs: int = 1,
                  random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize MLE optimizer
@@ -46,7 +46,9 @@ class MLEOptimizer(BaseEstimator):
         bounds : dict, optional
             Parameter bounds for constrained optimization
         n_jobs : int
-            Number of parallel jobs (-1 = all cores, 1 = no parallelization)
+            Thread workers for optional MLE init / objective pools (default 1).
+            Values ``<= 0`` are treated as ``cpu_count()`` when parallelism runs.
+            SciPy ``minimize`` is always single-threaded.
         random_seed : int, optional
             Seed for initial-parameter RNG (None = non-deterministic global ``np.random``)
         """
@@ -122,7 +124,6 @@ class MLEOptimizer(BaseEstimator):
         if initial_params is None:
             # Usar búsqueda paralela de parámetros si el dataset es grande
             if self._should_parallelize(len(diff_data), 'mle_optimization'):
-                print(f"   🔧 Usando búsqueda paralela de parámetros iniciales ({self.n_jobs} cores)")
                 param_ranges = self._get_parameter_ranges(p, q)
                 search_result = self._parallel_parameter_search(
                     diff_data,

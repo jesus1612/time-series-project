@@ -12,6 +12,8 @@ from typing import List, Optional
 import numpy as np
 import pandas as pd
 
+from .coercion import coerce_series_to_numeric
+
 _DATETIME_KEYWORDS = (
     "date",
     "time",
@@ -87,12 +89,9 @@ def suggest_numeric_columns(df: pd.DataFrame) -> List[str]:
             sample = df[col].dropna().head(10)
             if len(sample) == 0:
                 continue
-            test_values = sample.astype(str).str.replace("$", "", regex=False)
-            test_values = test_values.str.replace(",", "", regex=False)
-            test_values = test_values.str.replace("%", "", regex=False)
-            test_values = test_values.str.strip()
-            pd.to_numeric(test_values, errors="raise")
-            numeric_cols.append(str(col))
+            coerced = coerce_series_to_numeric(sample)
+            if coerced.notna().all():
+                numeric_cols.append(str(col))
         except (ValueError, TypeError, AttributeError):
             continue
 

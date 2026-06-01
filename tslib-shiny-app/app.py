@@ -37,7 +37,6 @@ for _tslib_log in ("tslib.spark", "tslib.timing"):
         _h.setFormatter(_TSLibCompactFormatter())
         _lh.addHandler(_h)
         _lh.propagate = False
-from components.stepper import StepperComponent
 from components.layout import (
     create_app_layout,
     create_data_table,
@@ -59,18 +58,13 @@ from services.execution_log import (
     short_error,
     engine_log_session,
 )
-from services.chunked_ingestion import (
-    inspect_csv_path,
-    load_value_column_tail,
-    validate_value_column_by_chunks,
-)
 from services.evaluation_plots import (
     plot_residual_acf_plotly,
     plot_residual_hist_qq_plotly,
     plot_residuals_plotly,
     plot_standardized_residuals_plotly,
 )
-from config_limits import HEAVY_LOCAL_FILE_MAX_BYTES, MAX_UPLOAD_FILE_BYTES
+from config_limits import MAX_UPLOAD_FILE_BYTES
 from typing import Any, Dict, List, Optional, Tuple
 
 import plotly.graph_objects as go
@@ -241,8 +235,6 @@ STEPS = [
     }
 ]
 
-stepper = StepperComponent(STEPS)
-
 app_ui = ui.page_fluid(
     ui.tags.head(
         ui.tags.link(
@@ -337,11 +329,6 @@ def server(input, output, session):
         "auto_select": True,
         "execution_metadata": {},
         "runtime_warnings": [],
-        # Large local CSV (chunked validation / tail modeling)
-        "data_source_mode": "upload",
-        "data_path": None,
-        "chunk_validation_report": None,
-        "heavy_modeling_rows": 50_000,
         "last_modeling_value_vector": None,
     })
     uploaded_dataframe = reactive.Value(None)
@@ -350,7 +337,7 @@ def server(input, output, session):
     tslib_service = TSLibService()
 
     def _historical_series_for_results_plots(state: dict, df: Optional[pd.DataFrame], value_col: Optional[str]) -> np.ndarray:
-        """Use the same value vector as the last model fit (upload = full column; local_csv = tail window)."""
+        """Use the same value vector as the last model fit."""
         vec = state.get("last_modeling_value_vector")
         if vec is not None:
             return np.asarray(vec, dtype=float).ravel()
@@ -483,22 +470,6 @@ def server(input, output, session):
             )
         return _plotly_forecast_layout(fig, plot_title)
 
-    @render.ui
-    def spark_status_header_ui():
-        """Mini status badge for Spark availability in header."""
-        state = app_state.get()
-        try:
-            raw = input.model_type() if hasattr(input, "model_type") else None
-        except Exception:
-            raw = None
-        model_type = _effective_model_type_display(raw, state.get("model_type"))
-        if model_type not in ["AR", "MA", "ARMA", "ARIMA", "SARIMA"]:
-            return ui.div()
-        status = tslib_service.get_spark_parallel_status(model_type=model_type)
-        cls = "status-success" if status.get("available") else "status-warning"
-        text = "Spark paralelo: disponible" if status.get("available") else "Spark paralelo: no disponible"
-        return ui.div(text, class_=f"status-indicator {cls}")
-    
     # Stepper navigation renderer
     @render.ui
     def stepper_navigation():
@@ -557,18 +528,7 @@ def server(input, output, session):
         state = app_state.get()
         
         if current_step == 0:
-            try:
-                inp_mode = input.data_source_mode()
-            except Exception:
-                inp_mode = None
-            stored_mode = state.get("data_source_mode", "upload")
-            if inp_mode in ("upload", "local_csv"):
-                mode_sel = inp_mode
-            elif stored_mode in ("upload", "local_csv"):
-                mode_sel = stored_mode
-            else:
-                mode_sel = "upload"
-            return render_upload_ui(selected_data_source_mode=mode_sel)
+            return render_upload_ui()
         elif current_step == 1:
             return render_visualization_ui()
         elif current_step == 2:
@@ -598,19 +558,6 @@ def server(input, output, session):
     def upload_area_ui():
         """Render upload area only when no data is loaded"""
         state = app_state.get()
-        try:
-            mode = input.data_source_mode()
-        except Exception:
-            mode = state.get("data_source_mode", "upload")
-        if mode == "local_csv":
-            return ui.div(
-                ui.tags.p(
-                    "En modo CSV grande usa el selector de archivo debajo o la ruta manual; "
-                    "esta zona es solo para el modo «Subir archivo».",
-                    class_="text-muted",
-                ),
-                class_="mt-2",
-            )
         if state.get("data_loaded"):
             return ui.div()
         
@@ -619,62 +566,6 @@ def server(input, output, session):
                 input_id="file_upload",
                 accept=".csv"
             ),
-        )
-
-    @render.ui
-    def heavy_local_path_ui():
-        """Path + scan controls for large local CSV mode."""
-        try:
-            mode = input.data_source_mode()
-        except Exception:
-            mode = "upload"
-        if mode != "local_csv":
-            return ui.div()
-        state = app_state.get()
-        n_tail = int(state.get("heavy_modeling_rows", 50_000))
-        lim_gb = HEAVY_LOCAL_FILE_MAX_BYTES / (1024 * 1024 * 1024)
-        return ui.div(
-            ui.tags.h5("CSV en disco (este equipo)", class_="mt-3"),
-            ui.tags.p(
-                "Puedes elegir el archivo con el Finder (abre el diálogo del sistema). "
-                "Eso copia el archivo al temporal del servidor; para CSV muy grandes sin copia extra, "
-                "usa la ruta absoluta manual y «Escanear CSV».",
-                class_="text-muted small mb-2",
-            ),
-            create_form_group(
-                label="Seleccionar archivo .csv",
-                control=create_file_upload_area(
-                    input_id="heavy_local_file",
-                    accept=".csv",
-                ),
-                help_text=(
-                    f"Misma máquina que ejecuta Shiny. Tamaño máximo en este modo: ~{lim_gb:.0f} GB "
-                    "(copia vía navegador)."
-                ),
-            ),
-            create_form_group(
-                label="O bien: ruta absoluta al archivo .csv",
-                control=ui.input_text(
-                    "heavy_local_path",
-                    "",
-                    value="",
-                    placeholder="/Users/tu_usuario/datos/serie_grande.csv",
-                ),
-                help_text="Sin copia por navegador; el proceso lee directamente desde disco.",
-            ),
-            create_form_group(
-                label="Filas para modelado (cola de la serie)",
-                control=ui.input_numeric(
-                    "heavy_modeling_rows",
-                    "",
-                    value=n_tail,
-                    min=1000,
-                    max=5_000_000,
-                ),
-                help_text="Tras validar, el ajuste usa solo las últimas N observaciones numéricas de la columna de valores.",
-            ),
-            ui.input_action_button("heavy_scan_csv", "Escanear CSV", class_="btn btn-secondary"),
-            class_="mb-2",
         )
     
     @render.ui
@@ -862,8 +753,6 @@ def server(input, output, session):
             return ui.div()
         
         messages = validation.get("messages", [])
-        warnings = validation.get("warnings", [])
-        runtime_warnings = validation.get("runtime_warnings", []) or []
         is_valid = validation.get("valid", False)
 
         result_class = "status-success" if is_valid else "status-warning"
@@ -871,18 +760,6 @@ def server(input, output, session):
         return ui.div(
             ui.div(
                 *[ui.div(msg, class_=f"status-indicator {result_class}") for msg in messages],
-                *[ui.div(f"⚠️ {warn}", class_="status-indicator status-warning") for warn in warnings],
-                *(
-                    [
-                        ui.tags.h6("Avisos del motor (Python / librerías)", class_="mt-3 mb-2"),
-                        *[
-                            ui.div(f"⚠ {rw}", class_="status-indicator status-warning")
-                            for rw in runtime_warnings
-                        ],
-                    ]
-                    if runtime_warnings
-                    else []
-                ),
                 class_="mt-3"
             ),
         )
@@ -1121,11 +998,6 @@ def server(input, output, session):
         
         plt.tight_layout()
         return fig
-    
-    @render.ui
-    def acf_pacf_debug():
-        """Placeholder for ACF/PACF debug readout (optional)."""
-        return ui.div()
 
     # Model selection renders
     @render.ui
@@ -1327,7 +1199,6 @@ def server(input, output, session):
                 new_state = current_state.copy()
                 new_state["current_step"] = current_step + 1
                 app_state.set(new_state)
-                stepper.current_step = current_step + 1
     
     @reactive.effect
     @reactive.event(input.prev_step)
@@ -1340,7 +1211,6 @@ def server(input, output, session):
             new_state = current_state.copy()
             new_state["current_step"] = current_step - 1
             app_state.set(new_state)
-            stepper.current_step = current_step - 1
     
     # Execution renders
     @render.ui
@@ -1457,32 +1327,6 @@ def server(input, output, session):
             class_="text-muted"
         )
 
-    @render.ui
-    def runtime_warnings_ui():
-        """Show Python / Spark / TSLib warnings captured during execution."""
-        state = app_state.get()
-        if not state.get("analysis_complete"):
-            return ui.div()
-        msgs = state.get("runtime_warnings") or []
-        if not msgs:
-            return ui.div(
-                ui.tags.p(
-                    "No se registraron avisos del motor en la última ejecución.",
-                    class_="text-muted",
-                )
-            )
-        return ui.div(
-            ui.tags.p(
-                "Mensajes emitidos por librerías (p. ej. estacionariedad, APIs de Spark). "
-                "Revisarlos no implica fallo del análisis.",
-                class_="text-muted small mb-2",
-            ),
-            *[
-                ui.div(f"⚠ {m}", class_="status-indicator status-warning mb-1")
-                for m in msgs
-            ],
-        )
-    
     @render.ui
     def execution_timing_subtitle():
         """Context line for execution timing chart (per model type)."""
@@ -1942,15 +1786,12 @@ def server(input, output, session):
             new_state = app_state.get().copy()
             new_state["data_loaded"] = False
             new_state["uploaded_data"] = None
-            new_state["data_path"] = None
-            new_state["chunk_validation_report"] = None
             new_state["last_modeling_value_vector"] = None
             new_state["current_step"] = 0
             new_state["data_validated"] = False
             new_state["validation_report"] = {}
             new_state["exploratory_analysis"] = None
             new_state["analysis_complete"] = False
-            stepper.current_step = 0
             app_state.set(new_state)
             return
         
@@ -1997,9 +1838,6 @@ def server(input, output, session):
         
         new_state = app_state.get().copy()
         new_state["data_loaded"] = not df.empty
-        new_state["data_source_mode"] = "upload"
-        new_state["data_path"] = None
-        new_state["chunk_validation_report"] = None
         new_state["last_modeling_value_vector"] = None
         new_state["uploaded_data"] = {
             "filename": file_name,
@@ -2013,140 +1851,6 @@ def server(input, output, session):
         new_state["validation_report"] = {}
         new_state["exploratory_analysis"] = None
         new_state["analysis_complete"] = False
-        stepper.current_step = 0
-        app_state.set(new_state)
-
-    @reactive.effect
-    @reactive.event(input.data_source_mode)
-    def handle_data_source_mode_change():
-        """Reset load state when switching between upload and local CSV mode."""
-        try:
-            mode = input.data_source_mode()
-        except Exception:
-            return
-        new_state = app_state.get().copy()
-        if new_state.get("data_source_mode") == mode:
-            return
-        uploaded_dataframe.set(None)
-        new_state["data_source_mode"] = mode
-        new_state["data_loaded"] = False
-        new_state["data_path"] = None
-        new_state["chunk_validation_report"] = None
-        new_state["data_validated"] = False
-        new_state["validation_report"] = {}
-        new_state["exploratory_analysis"] = None
-        new_state["analysis_complete"] = False
-        new_state["uploaded_data"] = None
-        new_state["last_modeling_value_vector"] = None
-        app_state.set(new_state)
-
-    def _apply_heavy_csv_sample(raw_path: str) -> None:
-        """Shared path for manual scan and browser-picked temp CSV (local_csv mode)."""
-        try:
-            n_tail = int(input.heavy_modeling_rows())
-        except Exception:
-            n_tail = 50_000
-        n_tail = max(1000, min(n_tail, 5_000_000))
-        try:
-            info = inspect_csv_path(raw_path)
-        except Exception as exc:
-            ui.notification_show(
-                f"No se pudo leer el CSV: {exc}",
-                type="error",
-                duration=8,
-            )
-            return
-        sample_df = info["sample_df"]
-        uploaded_dataframe.set(sample_df)
-        new_state = app_state.get().copy()
-        new_state["data_loaded"] = not sample_df.empty
-        new_state["data_source_mode"] = "local_csv"
-        new_state["data_path"] = info["path"]
-        new_state["heavy_modeling_rows"] = n_tail
-        new_state["chunk_validation_report"] = None
-        new_state["uploaded_data"] = {
-            "filename": Path(info["path"]).name,
-            "size": info["file_size_bytes"],
-            "rows": int(sample_df.shape[0]),
-            "row_count_display": f"{int(sample_df.shape[0])} (muestra)",
-            "columns": int(sample_df.shape[1]),
-        }
-        new_state["current_step"] = 0
-        new_state["data_validated"] = False
-        new_state["validation_report"] = {}
-        new_state["exploratory_analysis"] = None
-        new_state["analysis_complete"] = False
-        new_state["last_modeling_value_vector"] = None
-        stepper.current_step = 0
-        app_state.set(new_state)
-        ui.notification_show(
-            "Muestra cargada. Elige columnas; la validación recorrerá el archivo completo por bloques.",
-            type="message",
-            duration=5,
-        )
-
-    @reactive.effect
-    @reactive.event(input.heavy_local_file)
-    def handle_heavy_local_file():
-        """Browser/Finder-picked CSV copied to server temp; same scan as manual path."""
-        try:
-            mode = input.data_source_mode()
-        except Exception:
-            return
-        if mode != "local_csv":
-            return
-        file_info = input.heavy_local_file()
-        if not file_info:
-            return
-        meta = file_info[0]
-        temp_path = meta.get("datapath")
-        file_size = meta.get("size")
-        if not temp_path:
-            return
-        if file_size is not None and file_size > HEAVY_LOCAL_FILE_MAX_BYTES:
-            lim_gb = HEAVY_LOCAL_FILE_MAX_BYTES / (1024 * 1024 * 1024)
-            ui.notification_show(
-                f"El archivo supera ~{lim_gb:.0f} GB en modo selección por navegador. "
-                "Usa la ruta absoluta y «Escanear CSV» para leer directo desde disco.",
-                type="error",
-                duration=10,
-            )
-            return
-        _apply_heavy_csv_sample(temp_path)
-
-    @reactive.effect
-    @reactive.event(input.heavy_scan_csv)
-    def handle_heavy_scan_csv():
-        """Load head sample from a large local CSV path (full scan happens on column validation)."""
-        try:
-            mode = input.data_source_mode()
-        except Exception:
-            return
-        if mode != "local_csv":
-            return
-        raw_path = (input.heavy_local_path() or "").strip()
-        if not raw_path:
-            ui.notification_show(
-                "Selecciona un .csv arriba o escribe la ruta absoluta y vuelve a escanear.",
-                type="warning",
-                duration=4,
-            )
-            return
-        _apply_heavy_csv_sample(raw_path)
-
-    @reactive.effect
-    @reactive.event(input.heavy_modeling_rows)
-    def handle_heavy_modeling_rows_change():
-        """Persist tail window size for local CSV modeling."""
-        if not hasattr(input, "heavy_modeling_rows"):
-            return
-        try:
-            n = int(input.heavy_modeling_rows())
-        except Exception:
-            return
-        n = max(1000, min(n, 5_000_000))
-        new_state = app_state.get().copy()
-        new_state["heavy_modeling_rows"] = n
         app_state.set(new_state)
 
     def _run_auto_validate_and_maybe_advance(
@@ -2165,62 +1869,22 @@ def server(input, output, session):
             if base.get("current_step", 0) != 0:
                 return
 
-        mode = base.get("data_source_mode", "upload")
-        path = base.get("data_path")
-        chunk_summary: Optional[Dict[str, Any]] = None
-
         try:
             exploratory = None
-            w_exp: list[str] = []
-
-            if mode == "local_csv" and path:
-                cr, w_val = run_with_recorded_warnings(
-                    lambda: validate_value_column_by_chunks(path, value_col)
-                )
-                chunk_summary = cr.get("chunk_summary")
-                validation_result = {
-                    "valid": bool(cr.get("valid", False)),
-                    "messages": list(cr.get("messages", [])),
-                    "warnings": list(cr.get("warnings", [])),
-                    "quality_report": cr.get("quality_report") or {},
-                    "length": int(cr.get("length", 0)),
-                    "runtime_warnings": list(cr.get("runtime_warnings", [])),
-                }
-                if validation_result.get("valid"):
-                    if pd.api.types.is_numeric_dtype(df[value_col]):
-                        data = df[value_col].values
-                    else:
-                        data = tslib_service.convert_to_numeric(df, value_col).values
-                    exploratory, w_exp = run_with_recorded_warnings(
-                        lambda: tslib_service.get_exploratory_analysis(
-                            data,
-                            validation_report=validation_result.get("quality_report", {}),
-                        )
-                    )
-                rw = list(
-                    dict.fromkeys(
-                        (validation_result.get("runtime_warnings") or []) + w_val + w_exp
+            validation_result, _w_val = run_with_recorded_warnings(
+                lambda: tslib_service.validate_data(df, value_col)
+            )
+            if validation_result.get("valid"):
+                if pd.api.types.is_numeric_dtype(df[value_col]):
+                    data = df[value_col].values
+                else:
+                    data = tslib_service.convert_to_numeric(df, value_col).values
+                exploratory, _w_exp = run_with_recorded_warnings(
+                    lambda: tslib_service.get_exploratory_analysis(
+                        data,
+                        validation_report=validation_result.get("quality_report", {}),
                     )
                 )
-                validation_result["runtime_warnings"] = rw
-            else:
-                validation_result, w_val = run_with_recorded_warnings(
-                    lambda: tslib_service.validate_data(df, value_col)
-                )
-                w_exp = []
-                if validation_result.get("valid"):
-                    if pd.api.types.is_numeric_dtype(df[value_col]):
-                        data = df[value_col].values
-                    else:
-                        data = tslib_service.convert_to_numeric(df, value_col).values
-                    exploratory, w_exp = run_with_recorded_warnings(
-                        lambda: tslib_service.get_exploratory_analysis(
-                            data,
-                            validation_report=validation_result.get("quality_report", {}),
-                        )
-                    )
-                rw = list(dict.fromkeys(w_val + w_exp))
-                validation_result = {**validation_result, "runtime_warnings": rw}
         except Exception as e:
             ui.notification_show(
                 f"Error en validación: {str(e)}",
@@ -2235,16 +1899,6 @@ def server(input, output, session):
         new_state["data_validated"] = bool(validation_result["valid"])
         new_state["validation_report"] = validation_result
         new_state["exploratory_analysis"] = exploratory
-        if mode == "local_csv" and path:
-            new_state["chunk_validation_report"] = chunk_summary
-            ud = dict(new_state.get("uploaded_data") or {})
-            ln = int(validation_result.get("length") or 0)
-            if ln > 0:
-                ud["rows"] = ln
-                ud["row_count_display"] = f"{ln} (archivo completo)"
-            new_state["uploaded_data"] = ud
-        else:
-            new_state["chunk_validation_report"] = None
         app_state.set(new_state)
 
     @reactive.effect
@@ -2409,24 +2063,12 @@ def server(input, output, session):
                 validation_bundle = state.get("validation_report") or {}
                 quality_report = validation_bundle.get("quality_report") or {}
 
-                # Get data: upload = full column in memory; local_csv = streaming tail from disk
-                if state.get("data_source_mode") == "local_csv" and state.get("data_path"):
-                    n_tail = int(state.get("heavy_modeling_rows") or 50_000)
-                    data = load_value_column_tail(
-                        state["data_path"],
-                        value_col,
-                        tail_max=n_tail,
-                    )
-                    if data.size == 0:
-                        raise ValueError(
-                            "No hay valores numéricos finitos en la cola del CSV para la columna seleccionada."
-                        )
+                # Get data from uploaded column (sorted by date when applicable)
+                df_fit = _sort_dataframe_by_date_column(df, state.get("date_column"))
+                if pd.api.types.is_numeric_dtype(df_fit[value_col]):
+                    data = df_fit[value_col].values
                 else:
-                    df_fit = _sort_dataframe_by_date_column(df, state.get("date_column"))
-                    if pd.api.types.is_numeric_dtype(df_fit[value_col]):
-                        data = df_fit[value_col].values
-                    else:
-                        data = tslib_service.convert_to_numeric(df_fit, value_col).values
+                    data = tslib_service.convert_to_numeric(df_fit, value_col).values
 
                 data = np.asarray(data, dtype=float).ravel()
                 modeling_vector_for_ui = data.copy()

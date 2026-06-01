@@ -1,7 +1,7 @@
 # Results feature UI components
 from shiny import ui
 from shinywidgets import output_widget
-from components.layout import create_card, create_metric_card
+from components.layout import create_card
 
 def render_results_ui() -> ui.Tag:
     """Render results step UI components"""

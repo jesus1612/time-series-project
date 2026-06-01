@@ -290,47 +290,7 @@ nav.navbar {
   line-height: 1.55;
 }
 
-/* Stepper/Wizard styles */
-.stepper-container {
-  background-color: var(--bg-card);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-lg);
-  padding: var(--spacing-xl);
-  margin: var(--spacing-lg);
-  box-shadow: var(--shadow-sm);
-}
-
-.stepper-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: var(--spacing-xl);
-  padding-bottom: var(--spacing-lg);
-  border-bottom: 1px solid var(--border-color);
-}
-
-.stepper-title {
-  font-family: var(--font-display);
-  font-size: clamp(1.1rem, 2vw, var(--font-size-xl));
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: var(--text-primary);
-  margin: 0;
-}
-
-.stepper-progress {
-  font-size: var(--font-size-sm);
-  color: var(--text-secondary);
-  background-color: var(--bg-tertiary);
-  padding: var(--spacing-sm) var(--spacing-md);
-  border-radius: var(--radius-md);
-}
-
-.stepper-content {
-  min-height: 400px;
-  padding: var(--spacing-lg) 0;
-}
-
+/* Stepper navigation (wizard footer buttons) */
 .stepper-navigation {
   display: flex;
   justify-content: space-between;
@@ -617,22 +577,6 @@ input[type="number"].shiny-bound-input:focus {
   color: #c9c4dc !important;
 }
 
-/* Progress bar */
-.progress-container {
-  background-color: var(--bg-tertiary);
-  border-radius: var(--radius-md);
-  height: 8px;
-  overflow: hidden;
-  margin: var(--spacing-md) 0;
-}
-
-.progress-bar {
-  background-color: var(--accent-primary);
-  height: 100%;
-  transition: width 0.3s ease;
-  border-radius: var(--radius-md);
-}
-
 /* Table styles */
 .table-container {
   background-color: var(--bg-card);
@@ -808,17 +752,6 @@ input[type="number"].shiny-bound-input:focus {
 
 /* Responsive design */
 @media (max-width: 768px) {
-  .stepper-container {
-    margin: var(--spacing-sm);
-    padding: var(--spacing-lg);
-  }
-  
-  .stepper-header {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--spacing-sm);
-  }
-  
   .stepper-navigation {
     flex-direction: column;
     gap: var(--spacing-sm);
@@ -1007,182 +940,6 @@ input[type="number"].shiny-bound-input:focus {
   font-weight: 600;
   color: var(--text-primary);
   margin: 0;
-}
-
-/* Benchmark dashboard — five-tone palette aligns with matplotlib figures */
-:root {
-  --bench-c1: #e07a5f;
-  --bench-c2: #2a9d8f;
-  --bench-c3: #457b9d;
-  --bench-c4: #e9c46a;
-  --bench-c5: #94a3b8;
-}
-
-.benchmark-dashboard {
-  max-width: 1200px;
-  margin: 0 auto;
-  padding: var(--spacing-md) var(--spacing-lg) var(--spacing-2xl);
-}
-
-.bench-hero {
-  margin-bottom: var(--spacing-xl);
-  padding-bottom: var(--spacing-lg);
-  border-bottom: 1px solid var(--border-color);
-}
-
-.bench-hero-title {
-  font-family: var(--font-display);
-  font-size: clamp(1.35rem, 2.5vw, 1.75rem);
-  font-weight: 700;
-  color: var(--text-primary);
-  margin: 0 0 var(--spacing-sm);
-  letter-spacing: -0.03em;
-}
-
-.bench-hero-lead {
-  font-size: var(--font-size-sm);
-  color: var(--text-secondary);
-  margin: 0;
-  max-width: 42rem;
-  line-height: 1.5;
-}
-
-.bench-palette-key {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-sm) var(--spacing-lg);
-  margin-top: var(--spacing-md);
-  align-items: center;
-}
-
-.bench-palette-swatch {
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
-  padding-left: 1rem;
-  position: relative;
-}
-
-.bench-palette-swatch::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 0.35em;
-  width: 0.55rem;
-  height: 0.55rem;
-  border-radius: 2px;
-}
-
-.bench-palette-swatch--1::before {
-  background: var(--bench-c1);
-}
-.bench-palette-swatch--2::before {
-  background: var(--bench-c2);
-}
-.bench-palette-swatch--3::before {
-  background: var(--bench-c3);
-}
-.bench-palette-swatch--4::before {
-  background: var(--bench-c4);
-}
-.bench-palette-swatch--5::before {
-  background: var(--bench-c5);
-}
-
-.bench-palette-key--two {
-  gap: var(--spacing-md) var(--spacing-xl);
-}
-
-.bench-palette-swatch--par::before {
-  background: #2a9d8f;
-}
-
-.bench-palette-swatch--lin::before {
-  background: #e879a8;
-}
-
-.bench-run-btn {
-  font-size: var(--font-size-sm);
-  font-weight: 600;
-  border-radius: var(--radius-lg);
-  min-width: 200px;
-}
-
-.bench-placeholder {
-  text-align: center;
-  padding: var(--spacing-2xl) var(--spacing-lg);
-  border: 1px dashed var(--border-light);
-  background: linear-gradient(180deg, var(--bg-card) 0%, var(--bg-secondary) 100%);
-}
-
-.bench-placeholder-text {
-  margin: 0;
-  font-size: var(--font-size-sm);
-  color: var(--text-muted);
-}
-
-.bench-running {
-  border: 1px solid var(--border-color);
-}
-
-.bench-section-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--accent);
-  text-transform: uppercase;
-  letter-spacing: 0.18em;
-  margin: var(--spacing-lg) 0 var(--spacing-sm);
-  padding-top: var(--spacing-md);
-  border-top: 1px solid var(--border-color);
-}
-
-.bench-charts-stack > .bench-chart-card:first-child .bench-section-title {
-  border-top: none;
-  padding-top: 0;
-  margin-top: 0;
-}
-
-.bench-chart-card {
-  margin-bottom: var(--spacing-md);
-}
-
-.bench-hint {
-  line-height: 1.45;
-  color: #c4bfd8 !important;
-}
-
-.bench-summary-wrap {
-  margin-top: var(--spacing-lg);
-}
-
-.bench-summary-pre {
-  margin: 0;
-  padding: var(--spacing-md) var(--spacing-lg);
-  font-size: var(--font-size-xs);
-  line-height: 1.55;
-  color: #e2e8f0 !important;
-  background-color: #0f1419;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.shiny-html-output pre.bench-summary-pre,
-div[data-shinyoutputcontainer] pre.bench-summary-pre {
-  color: #e2e8f0 !important;
-}
-
-.bench-error-pre {
-  margin: 0;
-  padding: var(--spacing-sm) var(--spacing-md);
-  font-size: var(--font-size-xs);
-  color: #fecaca;
-  background-color: #1f1215;
-  border: 1px solid #5c2d2d;
-  border-radius: var(--radius-sm);
-  max-height: 240px;
-  overflow: auto;
-  white-space: pre-wrap;
 }
 
 /* bslib / Shiny page background */

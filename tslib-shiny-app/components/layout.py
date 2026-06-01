@@ -82,31 +82,6 @@ def create_form_group(label: str, control: ui.Tag, help_text: str = None) -> ui.
         class_="form-group"
     )
 
-def create_status_badge(text: str, status: str = "info") -> ui.Tag:
-    """Create a status badge"""
-    
-    return ui.span(
-        text,
-        class_=f"status-indicator status-{status}"
-    )
-
-def create_progress_bar(value: int, max_value: int = 100, label: str = None) -> ui.Tag:
-    """Create a progress bar"""
-    
-    percentage = (value / max_value) * 100 if max_value > 0 else 0
-    
-    return ui.div(
-        ui.div(
-            ui.div(
-                class_="progress-bar",
-                style=f"width: {percentage}%"
-            ),
-            class_="progress-container"
-        ),
-        ui.div(label, class_="progress-label") if label else None,
-        class_="progress-wrapper"
-    )
-
 def create_data_table(
     data: list,
     headers: list = None,
@@ -177,25 +152,4 @@ def create_file_upload_area(
             ),
         ),
         class_="file-upload-wrapper",
-    )
-
-def create_action_buttons(
-    buttons: list,
-    class_name: str = "btn-group"
-) -> ui.Tag:
-    """Create a group of action buttons"""
-    
-    button_elements = []
-    for button in buttons:
-        button_elements.append(
-            ui.input_action_button(
-                button["id"],
-                button["label"],
-                class_=f"btn {button.get('class', 'btn-secondary')}"
-            )
-        )
-    
-    return ui.div(
-        *button_elements,
-        class_=class_name
     )

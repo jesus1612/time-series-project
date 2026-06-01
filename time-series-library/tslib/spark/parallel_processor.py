@@ -1,8 +1,7 @@
 """
 GenericParallelProcessor — Spark-based parallel processor for all TSLib model types.
 
-Extends the ARIMA infrastructure in parallel_arima.py to support AR, MA, ARMA,
-and ARIMA models with a single, unified API.
+Unified API for AR, MA, ARMA, and ARIMA on many series via Spark applyInPandas.
 
 Usage example (requires PySpark)::
 

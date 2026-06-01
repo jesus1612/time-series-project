@@ -9,10 +9,14 @@ import base64
 import logging
 
 # Import TSLib components (ARIMA lineal en la app usa pmdarima auto_arima; AR/MA/ARMA usan statsmodels)
-from tslib import ARModel, MAModel, ARMAModel, SARIMAModel
-from tslib.preprocessing.constants import DEFAULT_MIN_SERIES_LENGTH
-from tslib.preprocessing.validation import DataValidator
-from tslib.preprocessing import suggest_datetime_column, suggest_numeric_columns
+from tslib import ARModel, MAModel, ARMAModel, SARIMAModel  # pyright: ignore[reportMissingImports]
+from tslib.preprocessing.constants import DEFAULT_MIN_SERIES_LENGTH  # pyright: ignore[reportMissingImports]
+from tslib.preprocessing.validation import DataValidator  # pyright: ignore[reportMissingImports]
+from tslib.preprocessing import (  # pyright: ignore[reportMissingImports]
+    coerce_series_to_numeric,
+    suggest_datetime_column,
+    suggest_numeric_columns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +62,10 @@ def run_with_recorded_warnings(fn: Callable[[], T]) -> Tuple[T, List[str]]:
 
 def _validator_issue_to_spanish(issue: str) -> str:
     """Map known DataValidator English issues to Spanish UI strings."""
-    if issue.startswith("Too many missing values"):
+    if issue.startswith("Missing values detected"):
         return (
-            "Valores faltantes por encima del umbral permitido "
-            "(ver política documentada; por defecto 10 % de la serie)."
+            "Dataset contiene datos faltantes o no numéricos en la columna de valores. "
+            "Completa o corrige la serie antes de continuar."
         )
     if issue.startswith("Data too short"):
         return (
@@ -70,6 +74,8 @@ def _validator_issue_to_spanish(issue: str) -> str:
         )
     if issue == "Infinite values detected":
         return "Se detectaron valores infinitos en la serie."
+    if issue == "No finite numeric values in series":
+        return "No hay valores numéricos finitos en la columna seleccionada."
     return issue
 
 
@@ -945,10 +951,7 @@ class TSLibService:
             Dictionary with validation results and messages
         """
         try:
-            if pd.api.types.is_numeric_dtype(df[column]):
-                data = df[column].values
-            else:
-                data = self.convert_to_numeric(df, column).values
+            data = coerce_series_to_numeric(df[column]).values
 
             vr = self.validator.validate(data)
             tslib_ok = bool(vr.get("is_valid", False))
@@ -957,24 +960,13 @@ class TSLibService:
             for issue in vr.get("issues", []):
                 messages.append(_validator_issue_to_spanish(issue))
 
-            # DataValidator quality_report carries issues, warnings, and diagnostics
-            # (e.g. trend/seasonality heuristics) for exploratory context; no UI gating by inference.
-            warnings: List[str] = []
-
-            if np.any(np.isnan(data)):
-                tslib_ok = False
-                messages.insert(
-                    0,
-                    "Dataset contiene datos faltantes. No se puede procesar sin completar la serie.",
-                )
-
             if not tslib_ok:
                 messages.insert(0, "✗ Los datos no pasan la validación de TSLib")
 
             return {
                 "valid": tslib_ok,
                 "messages": messages,
-                "warnings": warnings,
+                "warnings": [],
                 "quality_report": vr,
                 "length": len(data),
                 "has_issues": not tslib_ok,
@@ -1003,28 +995,8 @@ class TSLibService:
         return suggest_numeric_columns(df)
     
     def convert_to_numeric(self, df: pd.DataFrame, column: str) -> pd.Series:
-        """
-        Convert a column to numeric, handling currency and percentage formats
-        
-        Args:
-            df: DataFrame containing the column
-            column: Name of column to convert
-            
-        Returns:
-            Series with numeric values
-        """
-        if pd.api.types.is_numeric_dtype(df[column]):
-            return df[column]
-        
-        # Convert to string and clean
-        series = df[column].astype(str)
-        series = series.str.replace('$', '', regex=False)
-        series = series.str.replace(',', '', regex=False)
-        series = series.str.replace('%', '', regex=False)
-        series = series.str.strip()
-        
-        # Convert to numeric
-        return pd.to_numeric(series, errors='coerce')
+        """Coerce a column to numeric (currency / percent strings → float)."""
+        return coerce_series_to_numeric(df[column])
     
     def fit_model(
         self,
@@ -1402,7 +1374,7 @@ class TSLibService:
         Default ``grid_mode='acf_pacf'``: caps max_p/max_q via ACF/PACF (diagram steps 5–7)
         after ADF/KPSS; ``auto_n`` only sets size buckets without ACF/PACF.
 
-        This is the only ARIMA parallel path in the app (not ``parallel_arima.py`` UDFs).
+        This is the only ARIMA parallel path in the app (11-step ``ParallelARIMAWorkflow``).
         Series must be complete (no NaN).
         """
         if not PARALLEL_ARIMA_AVAILABLE or ParallelARIMAWorkflow is None:

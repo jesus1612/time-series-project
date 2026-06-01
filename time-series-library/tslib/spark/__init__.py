@@ -7,21 +7,8 @@ package require PySpark >= 3.4.0 and Java 17+.
 
 Available components (when PySpark is installed)
 -------------------------------------------------
-Autocorrelation:
-    SparkACFCalculator   — distributed ACF computation
-    SparkPACFCalculator  — distributed PACF (Durbin-Levinson on Spark ACF)
-    SparkACFPACFAnalyzer — combined analyser with order suggestions
-
-Optimisation:
-    SparkMLEOptimizer    — distributed MLE parameter estimation
-
-Linear algebra / statistics:
-    SparkLinearAlgebra   — distributed matrix operations
-    SparkStatistics      — distributed summary statistics
-
 Parallel workflows:
     GenericParallelProcessor — AR, MA, ARMA, and ARIMA on many series (Pandas UDF)
-    ParallelARIMAProcessor — ARIMA-focused fit+predict via Pandas UDF
     ParallelARIMAWorkflow  — full 11-step parallel batch ARIMA workflow
     ParallelSARIMAWorkflow  — full parallel SARIMA workflow (seasonal extension)
     ParallelARWorkflow     — parallel classic AR(p) workflow (same methodology, q=0)
@@ -35,10 +22,10 @@ To check whether PySpark is ready:
 
     from tslib.spark import check_spark_availability
     if check_spark_availability():
-        from tslib.spark.acf_pacf import SparkACFCalculator
+        from tslib.spark import ParallelARIMAWorkflow
 """
 
-from .utils import check_spark_availability
+from ..utils.checks import check_spark_availability
 from .ensure import DISTRIBUTED_REQUIRES_SPARK, ensure_spark_session
 
 # Driver-only workflows (no Spark session required)
@@ -82,33 +69,17 @@ _SEQUENTIAL_EXPORTS = [
 # Guard everything behind a runtime availability check so the rest of TSLib
 # remains importable without PySpark installed.
 if check_spark_availability():
-    from .parallel_arima import fit_predict_arima_udf, ParallelARIMAProcessor
     from .parallel_arima_workflow import ParallelARIMAWorkflow
     from .parallel_sarima_workflow import ParallelSARIMAWorkflow, SequentialSARIMAWorkflow
     from .parallel_ar_workflow import ParallelARWorkflow, SequentialARWorkflow
     from .parallel_ma_workflow import ParallelMAWorkflow, SequentialMAWorkflow
     from .parallel_arma_workflow import ParallelARMAWorkflow, SequentialARMAWorkflow
     from .parallel_processor import GenericParallelProcessor
-    from .acf_pacf import SparkACFCalculator, SparkPACFCalculator, SparkACFPACFAnalyzer
-    from .optimization import SparkMLEOptimizer
-    from .math_operations import SparkLinearAlgebra, SparkStatistics
 
     __all__ = [
         "check_spark_availability",
         "ensure_spark_session",
         "DISTRIBUTED_REQUIRES_SPARK",
-        # ACF / PACF
-        "SparkACFCalculator",
-        "SparkPACFCalculator",
-        "SparkACFPACFAnalyzer",
-        # Optimisation
-        "SparkMLEOptimizer",
-        # Math
-        "SparkLinearAlgebra",
-        "SparkStatistics",
-        # Parallel workflow
-        "fit_predict_arima_udf",
-        "ParallelARIMAProcessor",
         "ParallelARIMAWorkflow",
         "SequentialARIMAWorkflow",
         "SequentialARWorkflow",
@@ -119,7 +90,6 @@ if check_spark_availability():
         "ParallelARWorkflow",
         "ParallelMAWorkflow",
         "ParallelARMAWorkflow",
-        # Generic parallel processor (all model types)
         "GenericParallelProcessor",
     ]
 else:

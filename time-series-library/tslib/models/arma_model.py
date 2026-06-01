@@ -61,10 +61,6 @@ class ARMAModel(TimeSeriesModel):
             Information criterion for model selection: 'aic' or 'bic'
         validation : bool
             Whether to validate input data
-        n_jobs : int
-            Number of parallel threads for ACF/PACF and MLE computation.
-            1 = sequential (default), -1 = all available cores.
-            Parallelism pays off for n_obs > ~2 000.
         """
         super().__init__()
         self.order = order
@@ -80,7 +76,7 @@ class ARMAModel(TimeSeriesModel):
         self._arma_process = None
         self._data_validator = DataValidator() if validation else None
         self._model_evaluator = ModelEvaluator()
-        self._acf_pacf_analyzer = ACFPACFAnalyzer()
+        self._acf_pacf_analyzer = ACFPACFAnalyzer(n_jobs=n_jobs)
         self._stationarity_analyzer = StationarityAnalyzer()
         self._order_selector = ARMAOrderSelector(max_ar, max_ma, criterion)
         
@@ -147,7 +143,7 @@ class ARMAModel(TimeSeriesModel):
             if self.order == (0, 0):
                 self.order = (1, 1)
         
-        # Fit the ARMA process (n_jobs controls ACF/PACF + MLE parallelism)
+        # Final fit; n_jobs forwarded to core ARMAProcess only
         self._arma_process = ARMAProcess(
             ar_order=self.order[0],
             ma_order=self.order[1],

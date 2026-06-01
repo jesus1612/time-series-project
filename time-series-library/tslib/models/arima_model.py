@@ -14,7 +14,6 @@ from ..core.arima import ARIMAProcess
 from ..core.optimization import DEFAULT_MLE_RANDOM_SEED
 from ..core.acf_pacf import ACFPACFAnalyzer
 from ..core.stationarity import StationarityAnalyzer
-from ..preprocessing.transformations import DifferencingTransformer, LogTransformer
 from ..preprocessing.validation import DataValidator, DataQualityReport
 from ..metrics.evaluation import ModelEvaluator
 from .selection import ARIMAOrderSelector
@@ -38,7 +37,7 @@ class ARIMAModel(TimeSeriesModel):
                  seasonal: bool = False,
                  seasonal_periods: Optional[int] = None,
                  validation: bool = True,
-                 n_jobs: int = -1,
+                 n_jobs: int = 1,
                  random_seed: Optional[int] = DEFAULT_MLE_RANDOM_SEED):
         """
         Initialize ARIMA model
@@ -63,8 +62,8 @@ class ARIMAModel(TimeSeriesModel):
             Number of seasonal periods
         validation : bool
             Whether to validate input data
-        n_jobs : int
-            Number of parallel jobs (-1 = all cores, 1 = no parallelization)
+        random_seed : int, optional
+            Seed for MLE initial-parameter RNG (None = non-deterministic)
         """
         super().__init__()
         self.order = order
@@ -82,7 +81,7 @@ class ARIMAModel(TimeSeriesModel):
         self._arima_process = None
         self._data_validator = DataValidator() if validation else None
         self._model_evaluator = ModelEvaluator()
-        self._acf_pacf_analyzer = ACFPACFAnalyzer()
+        self._acf_pacf_analyzer = ACFPACFAnalyzer(n_jobs=n_jobs)
         self._stationarity_analyzer = StationarityAnalyzer()
         self._order_selector = ARIMAOrderSelector(
             max_ar=max_p,
