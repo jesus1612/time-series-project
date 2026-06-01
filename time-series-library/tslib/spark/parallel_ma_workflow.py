@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import time
 import warnings
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -27,6 +27,7 @@ from ..preprocessing.transformations import LogTransformer
 from ..utils.checks import check_spark_availability
 from .core import get_optimized_spark_config
 from .ensure import ensure_spark_session
+from .forecast_scaling import scale_working_forecast_to_original
 
 try:
     from pyspark.sql.types import (
@@ -74,16 +75,25 @@ class ParallelMAWorkflow:
         acf_pacf_max_lag: Optional[int] = None,
         full_sample_reconcile: bool = True,
         full_sample_reconcile_top_k: int = 12,
+        fixed_order: Optional[Tuple[int, ...]] = None,
+        execution_mode: Literal["spark", "sequential"] = "spark",
     ):
-        if not check_spark_availability():
-            from .ensure import DISTRIBUTED_REQUIRES_SPARK
-
-            raise ImportError(DISTRIBUTED_REQUIRES_SPARK)
-
+        if execution_mode not in ("spark", "sequential"):
+            raise ValueError("execution_mode must be 'spark' or 'sequential'")
+        self._execution_mode = execution_mode
         self.verbose = verbose
         self.fitted_ = False
 
-        if spark_session is None:
+        if execution_mode == "spark":
+            if not check_spark_availability():
+                from .ensure import DISTRIBUTED_REQUIRES_SPARK
+
+                raise ImportError(DISTRIBUTED_REQUIRES_SPARK)
+        else:
+            self.spark = None
+            self._owns_spark = False
+
+        if execution_mode == "spark" and spark_session is None:
             cfg = dict(spark_config if spark_config is not None else get_optimized_spark_config(1000))
             cfg["spark.sql.execution.arrow.pyspark.enabled"] = "false"
             self.spark = ensure_spark_session(
@@ -94,7 +104,7 @@ class ParallelMAWorkflow:
                 register_global=True,
             )
             self._owns_spark = True
-        else:
+        elif execution_mode == "spark":
             self.spark = ensure_spark_session(
                 spark_session=spark_session,
                 spark_config=None,
@@ -148,6 +158,13 @@ class ParallelMAWorkflow:
         self._acf_pacf_max_lag = acf_pacf_max_lag
         self._full_sample_reconcile = bool(full_sample_reconcile)
         self._full_sample_reconcile_top_k = max(1, int(full_sample_reconcile_top_k))
+        if fixed_order is not None:
+            fo = tuple(int(x) for x in fixed_order)
+            if len(fo) != 1:
+                raise ValueError("fixed_order for MA must be (q,)")
+            self._fixed_order: Optional[Tuple[int, ...]] = fo
+        else:
+            self._fixed_order = None
 
     # --- Step 1: same stationarity loop as ParallelARIMAWorkflow -----------------
     def _calculate_variance_growth(self, data: np.ndarray) -> float:
@@ -331,6 +348,84 @@ class ParallelMAWorkflow:
                 }
             )
         return windows
+
+    def _fit_ma_window_row(self, wd: np.ndarray, q: int, wid: int) -> Dict[str, Any]:
+        """Single MA(q) fit on one sliding window (driver helper)."""
+        q = int(q)
+        try:
+            min_obs = max(q + 10, 30)
+            if len(wd) < min_obs:
+                raise ValueError(f"short window {len(wd)}")
+            model = MAProcess(order=q, n_jobs=1)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                model.fit(wd)
+            fp = model._fitted_params
+            ll = float(fp["log_likelihood"])
+            n_obs = len(wd)
+            aicc = InformationCriteria.aicc(ll, q + 1, n_obs)
+            theta = [float(fp["parameters"].get(f"theta_{i+1}", 0.0)) for i in range(q)]
+            mu = float(model.mean if hasattr(model, "mean") else 0.0)
+            sig2 = float(fp["parameters"].get("sigma2", 0.0))
+            return {
+                "window_id": wid,
+                "q": q,
+                "success": True,
+                "aicc": float(aicc),
+                "aic": float(fp["aic"]),
+                "bic": float(fp["bic"]),
+                "log_likelihood": ll,
+                "phi": [],
+                "theta": theta,
+                "c": mu,
+                "sigma2": sig2,
+                "error": "",
+            }
+        except Exception as e:
+            return {
+                "window_id": wid,
+                "q": q,
+                "success": False,
+                "aicc": np.inf,
+                "aic": np.inf,
+                "bic": np.inf,
+                "log_likelihood": np.nan,
+                "phi": [],
+                "theta": [],
+                "c": 0.0,
+                "sigma2": 0.0,
+                "error": str(e)[:200],
+            }
+
+    def _fit_sliding_sequential(self, windows: List[Dict[str, Any]], q_list: List[int]) -> pd.DataFrame:
+        if self.verbose:
+            print("\n" + "=" * 70)
+            print("STEP 5: Sequential MA sliding fit (driver)")
+            print("=" * 70)
+        rows: List[Dict[str, Any]] = []
+        t0 = time.perf_counter()
+        for w in windows:
+            wid = int(w["window_id"])
+            wd = np.asarray(w["data"], dtype=float)
+            for q in q_list:
+                rows.append(self._fit_ma_window_row(wd, int(q), wid))
+        elapsed = float(time.perf_counter() - t0)
+        self.spark_timing_["sequential_sliding_fit_s"] = elapsed
+        out = pd.DataFrame(rows)
+        if self.verbose:
+            print(f"  ⏱️  Sequential sliding fit: {elapsed:.2f}s")
+        self.results_["step4_5_sliding_fitting"] = {
+            "results_df": out,
+            "num_windows": len(windows),
+            "q_list": q_list,
+            "execution": "sequential",
+        }
+        return out
+
+    def _fit_sliding(self, windows: List[Dict[str, Any]], q_list: List[int]) -> pd.DataFrame:
+        if self._execution_mode == "sequential":
+            return self._fit_sliding_sequential(windows, q_list)
+        return self._fit_sliding_spark(windows, q_list)
 
     def _fit_sliding_spark(self, windows: List[Dict[str, Any]], q_list: List[int]) -> pd.DataFrame:
         import time as _time
@@ -573,6 +668,52 @@ class ParallelMAWorkflow:
         if not windows:
             return pd.DataFrame()
 
+        if self._execution_mode == "sequential":
+            rows_out: List[Dict[str, Any]] = []
+            t0 = time.perf_counter()
+            qq = int(q)
+            for w in windows:
+                wid = int(w["window_id"])
+                train_data = np.asarray(w["train_data"], dtype=float)
+                test_data = np.asarray(w["test_data"], dtype=float)
+                try:
+                    model = MAProcess(order=qq, n_jobs=1)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        model.fit(train_data)
+                    pred = model.predict(steps=len(test_data))
+                    rows_out.append(
+                        {
+                            "window_id": wid,
+                            "q": qq,
+                            "success": True,
+                            "mae": float(ForecastMetrics.mae(test_data, pred)),
+                            "rmse": float(ForecastMetrics.rmse(test_data, pred)),
+                            "mape": float(ForecastMetrics.mape(test_data, pred)),
+                            "error": "",
+                        }
+                    )
+                except Exception as e:
+                    rows_out.append(
+                        {
+                            "window_id": wid,
+                            "q": qq,
+                            "success": False,
+                            "mae": np.nan,
+                            "rmse": np.nan,
+                            "mape": np.nan,
+                            "error": str(e)[:500],
+                        }
+                    )
+            self.spark_timing_["sequential_backtest_s"] = float(time.perf_counter() - t0)
+            results_df = pd.DataFrame(rows_out)
+            self.results_["step7_8_validation"] = {
+                "results_df": results_df,
+                "num_windows": len(windows),
+                "execution": "sequential",
+            }
+            return results_df
+
         tasks_list = []
         for w in windows:
             tasks_list.append(
@@ -683,6 +824,66 @@ class ParallelMAWorkflow:
 
     def _diagnose(self, windows: List[Dict[str, Any]], q: int) -> pd.DataFrame:
         sig_level = float(self._config["significance_level"])
+        if self._execution_mode == "sequential":
+            rows_out: List[Dict[str, Any]] = []
+            t0 = time.perf_counter()
+            qq = int(q)
+            for w in windows:
+                wid = int(w["window_id"])
+                train_data = np.asarray(w["train_data"], dtype=float)
+                try:
+                    model = MAProcess(order=qq, n_jobs=1)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        model.fit(train_data)
+                    residuals = model.get_residuals()
+                    fitted_values = model.get_fitted_values()
+                    ra = self._residual_analyzer.analyze(residuals, fitted_values)
+                    acf_test = ra["autocorrelation_tests"]
+                    lb = ra["ljung_box_test"]
+                    lb_pass = float(lb["p_value"]) > sig_level
+                    acf_autocorrs = acf_test["autocorrelations"]
+                    n = len(residuals)
+                    conf_bound = 1.96 / np.sqrt(max(n, 1))
+                    sig_peaks = sum(1 for ac in acf_autocorrs if abs(ac) > conf_bound)
+                    acf_ok = sig_peaks <= 2
+                    rows_out.append(
+                        {
+                            "window_id": wid,
+                            "q": qq,
+                            "ljung_box_statistic": float(lb["statistic"]),
+                            "ljung_box_p_value": float(lb["p_value"]),
+                            "ljung_box_pass": bool(lb_pass),
+                            "acf_significant_peaks": int(sig_peaks),
+                            "acf_pass": bool(acf_ok),
+                            "overall_pass": bool(lb_pass and acf_ok),
+                            "success": True,
+                            "error": "",
+                        }
+                    )
+                except Exception as e:
+                    rows_out.append(
+                        {
+                            "window_id": wid,
+                            "q": qq,
+                            "ljung_box_statistic": np.nan,
+                            "ljung_box_p_value": np.nan,
+                            "ljung_box_pass": False,
+                            "acf_significant_peaks": -1,
+                            "acf_pass": False,
+                            "overall_pass": False,
+                            "success": False,
+                            "error": str(e)[:500],
+                        }
+                    )
+            self.spark_timing_["sequential_diagnostics_s"] = float(time.perf_counter() - t0)
+            diagnostics_df = pd.DataFrame(rows_out)
+            self.results_["step9_diagnostics"] = {
+                "diagnostics_df": diagnostics_df,
+                "execution": "sequential",
+            }
+            return diagnostics_df
+
         tasks_list = [
             {
                 "window_id": int(w["window_id"]),
@@ -850,12 +1051,13 @@ class ParallelMAWorkflow:
         n = len(data)
         self.spark_timing_ = {}
 
-        tw = time.perf_counter()
-        try:
-            self.spark.range(1).count()
-        except Exception:
-            pass
-        self.spark_timing_["executor_warmup_s"] = float(time.perf_counter() - tw)
+        if self._execution_mode == "spark":
+            tw = time.perf_counter()
+            try:
+                self.spark.range(1).count()
+            except Exception:
+                pass
+            self.spark_timing_["executor_warmup_s"] = float(time.perf_counter() - tw)
 
         d_prep, log_needed, transformer = self._determine_differencing_order(data)
         self.differencing_order_ = int(d_prep)
@@ -871,21 +1073,31 @@ class ParallelMAWorkflow:
             working_data = y
 
         cfg = self._determine_parameter_ranges(n)
-        cfg = self._apply_grid_mode(cfg, working_data, d_prep, n)
         self._config.update(cfg)
         self.results_["config"] = dict(self._config, grid_mode=self._grid_mode, d_max=self._d_max)
 
-        q_list = self._q_candidates(int(cfg["max_q"]))
-        self.results_["step2_3_grid"] = {"max_q": cfg["max_q"], "q_list": q_list}
+        if self._fixed_order is not None:
+            best_q = int(self._fixed_order[0])
+            self._config["fixed_order"] = self._fixed_order
+            self.order_ = (best_q,)
+            if self.verbose:
+                print(f"\n  Orden fijo (manual): MA({best_q})")
+        else:
+            cfg = self._apply_grid_mode(cfg, working_data, d_prep, n)
+            self._config.update(cfg)
+            self.results_["config"] = dict(self._config, grid_mode=self._grid_mode, d_max=self._d_max)
 
-        sliding_windows = self._create_sliding_windows(
-            working_data, cfg["num_sliding_windows"], cfg["overlap_sliding"]
-        )
-        slide_df = self._fit_sliding_spark(sliding_windows, q_list)
-        best_q, conf = self._select_global_q(slide_df)
-        if self._full_sample_reconcile:
-            best_q, conf = self._reconcile_full_sample(working_data, best_q, conf)
-        self.order_ = (best_q,)
+            q_list = self._q_candidates(int(cfg["max_q"]))
+            self.results_["step2_3_grid"] = {"max_q": cfg["max_q"], "q_list": q_list}
+
+            sliding_windows = self._create_sliding_windows(
+                working_data, cfg["num_sliding_windows"], cfg["overlap_sliding"]
+            )
+            slide_df = self._fit_sliding(sliding_windows, q_list)
+            best_q, conf = self._select_global_q(slide_df)
+            if self._full_sample_reconcile:
+                best_q, conf = self._reconcile_full_sample(working_data, best_q, conf)
+            self.order_ = (best_q,)
 
         fixed_w = self._create_fixed_windows(working_data, cfg["num_fixed_windows"])
         self._backtest(fixed_w, best_q)
@@ -915,6 +1127,14 @@ class ParallelMAWorkflow:
         self.results_["spark_timing"] = dict(self.spark_timing_)
         return self
 
+    def _forecast_to_original_scale(self, pred: np.ndarray) -> np.ndarray:
+        return scale_working_forecast_to_original(
+            pred,
+            data_=self.data_,
+            differencing_order=int(getattr(self, "differencing_order_", 0) or 0),
+            log_transformer=getattr(self, "_log_transformer", None),
+        )
+
     def predict(
         self,
         steps: int = 1,
@@ -927,17 +1147,14 @@ class ParallelMAWorkflow:
             raise ValueError("Steps must be positive")
         if return_conf_int:
             pred, ci = self._final_model.predict(steps=steps, return_conf_int=True)
-            if self._log_transformer is not None:
-                pred = self._log_transformer.inverse_transform(pred)
-                ci = (
-                    self._log_transformer.inverse_transform(ci[0]),
-                    self._log_transformer.inverse_transform(ci[1]),
-                )
+            pred = self._forecast_to_original_scale(pred)
+            ci = (
+                self._forecast_to_original_scale(ci[0]),
+                self._forecast_to_original_scale(ci[1]),
+            )
             return pred, ci
         pred = self._final_model.predict(steps=steps, return_conf_int=False)
-        if self._log_transformer is not None:
-            pred = self._log_transformer.inverse_transform(pred)
-        return pred
+        return self._forecast_to_original_scale(pred)
 
     def __del__(self):
         try:
@@ -945,3 +1162,12 @@ class ParallelMAWorkflow:
                 self.spark.stop()
         except Exception:
             pass
+
+
+class SequentialMAWorkflow(ParallelMAWorkflow):
+    """Same parallel MA methodology on the driver (no Spark)."""
+
+    def __init__(self, **kwargs: Any):
+        kwargs.setdefault("execution_mode", "sequential")
+        kwargs.pop("spark_session", None)
+        super().__init__(spark_session=None, **kwargs)

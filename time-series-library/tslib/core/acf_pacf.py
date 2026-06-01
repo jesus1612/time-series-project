@@ -17,8 +17,8 @@ PACF at lag k (Durbin-Levinson algorithm):
 
     φ_{k,j} = φ_{k-1,j} - φ_{k,k} · φ_{k-1,k-j},  j = 1, …, k-1
 
-Spark-based variants (SparkACFCalculator, SparkPACFCalculator, SparkACFPACFAnalyzer)
-live in tslib.spark.acf_pacf and require PySpark.
+Distributed ACF/PACF for very large series may be added under tslib.spark in the future;
+workflows use the driver-side helpers in ``tslib.core.arima_order_suggestion``.
 """
 
 import numpy as np
@@ -42,10 +42,10 @@ class ACFCalculator:
     max_lags : int, optional
         Maximum number of lags. Defaults to min(n//4, 40).
     n_jobs : int
-        Parallel workers for large datasets (-1 = all cores).
+        Thread workers for optional parallel ACF when n_obs > 1000 (default 1).
     """
 
-    def __init__(self, max_lags: Optional[int] = None, n_jobs: int = -1):
+    def __init__(self, max_lags: Optional[int] = None, n_jobs: int = 1):
         self.max_lags = max_lags
         self.n_jobs = n_jobs if n_jobs > 0 else mp.cpu_count()
         self._acf_values: Optional[np.ndarray] = None
@@ -161,7 +161,7 @@ class PACFCalculator:
         Passed to the underlying ACFCalculator.
     """
 
-    def __init__(self, max_lags: Optional[int] = None, n_jobs: int = -1):
+    def __init__(self, max_lags: Optional[int] = None, n_jobs: int = 1):
         self.max_lags = max_lags
         self.n_jobs = n_jobs if n_jobs > 0 else mp.cpu_count()
         self._pacf_values: Optional[np.ndarray] = None
@@ -248,12 +248,14 @@ class ACFPACFAnalyzer:
     ----------
     max_lags : int, optional
         Maximum lags to analyse.
+    n_jobs : int
+        Passed to ``ACFCalculator`` / ``PACFCalculator`` (default 1).
     """
 
-    def __init__(self, max_lags: Optional[int] = None):
+    def __init__(self, max_lags: Optional[int] = None, n_jobs: int = 1):
         self.max_lags = max_lags
-        self.acf_calc = ACFCalculator(max_lags)
-        self.pacf_calc = PACFCalculator(max_lags)
+        self.acf_calc = ACFCalculator(max_lags, n_jobs=n_jobs)
+        self.pacf_calc = PACFCalculator(max_lags, n_jobs=n_jobs)
 
     def analyze(self, data: np.ndarray) -> dict:
         """

@@ -50,7 +50,6 @@ def render_model_selection_ui(
             # Auto-selection switch
             ui.div(
                 ui.input_switch("auto_select", "Selección automática de orden", value=auto_select_value),
-                ui.tags.p("Activar para que el modelo seleccione automáticamente los parámetros óptimos", class_="text-muted"),
                 class_="mb-4"
             ),
             # Manual parameters (shown when auto_select is False)
@@ -61,7 +60,6 @@ def render_model_selection_ui(
                 create_form_group(
                     label="Pasos a Pronosticar",
                     control=ui.input_numeric("forecast_steps", "", value=10, min=1, max=100),
-                    help_text="Número de pasos futuros a predecir"
                 ),
                 ui.input_switch("include_confidence", "Incluir intervalos de confianza", value=True),
                 class_="mt-3"
@@ -72,7 +70,7 @@ def render_model_selection_ui(
                 ui.output_ui("execution_summary"),
                 ui.output_ui("spark_parallel_status_ui"),
                 ui.div(
-                    ui.tags.h6("Registro de la corrida", class_="mt-3 mb-2"),
+                    ui.tags.h6("Logs de ejecución", class_="mt-3 mb-2"),
                     ui.output_ui("execution_log"),
                     class_="mb-2",
                 ),

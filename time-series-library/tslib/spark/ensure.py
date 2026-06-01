@@ -67,10 +67,18 @@ def ensure_spark_session(
         get_or_create_spark_session,
     )
 
+    from .runtime_info import configure_quiet_spark, log_spark_runtime_info
+
     if spark_session is not None:
         if _spark_session_is_active(spark_session):
             if register_global:
                 SparkSessionManager.set_global_spark(spark_session)
+            log_spark_runtime_info(
+                spark_session,
+                source="ensure_spark_session(provided)",
+                reused=True,
+            )
+            configure_quiet_spark(spark_session)
             return spark_session
         raise RuntimeError(
             "The provided SparkSession is stopped or unusable. "
@@ -85,6 +93,12 @@ def ensure_spark_session(
         if active is not None and _spark_session_is_active(active):
             if register_global:
                 SparkSessionManager.set_global_spark(active)
+            log_spark_runtime_info(
+                active,
+                source="ensure_spark_session(active_jvm)",
+                reused=True,
+            )
+            configure_quiet_spark(active)
             return active
     except Exception:
         pass
@@ -97,4 +111,10 @@ def ensure_spark_session(
     )
     if register_global:
         SparkSessionManager.set_global_spark(spark)
+    configure_quiet_spark(spark)
+    log_spark_runtime_info(
+        spark,
+        source="ensure_spark_session(created)",
+        reused=False,
+    )
     return spark

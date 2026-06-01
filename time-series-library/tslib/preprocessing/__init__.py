@@ -1,36 +1,19 @@
 """
-Data preprocessing module
-
-Contains transformers and validators for time series data:
-- Transformations: Differencing, log transforms, Box-Cox
-- Validation: Data quality checks and cleaning
+Data preprocessing: validation, column hints, numeric coercion, log transform.
 """
 
-from .transformations import (
-    DifferencingTransformer,
-    LogTransformer,
-    BoxCoxTransformer,
-)
-from .validation import DataValidator
-from .constants import DEFAULT_MAX_MISSING_RATIO, DEFAULT_MIN_SERIES_LENGTH
+from .coercion import coerce_series_to_numeric
+from .transformations import LogTransformer
+from .validation import DataValidator, DataQualityReport
+from .constants import DEFAULT_MIN_SERIES_LENGTH
 from .column_suggestions import suggest_datetime_column, suggest_numeric_columns
-from .resampling import resample_series, resample_numpy_with_index
 
 __all__ = [
-    "DifferencingTransformer",
-    "LogTransformer", 
-    "BoxCoxTransformer",
+    "coerce_series_to_numeric",
+    "LogTransformer",
     "DataValidator",
-    "DEFAULT_MAX_MISSING_RATIO",
+    "DataQualityReport",
     "DEFAULT_MIN_SERIES_LENGTH",
     "suggest_datetime_column",
     "suggest_numeric_columns",
-    "resample_series",
-    "resample_numpy_with_index",
 ]
-
-
-
-
-
-

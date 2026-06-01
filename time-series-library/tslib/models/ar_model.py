@@ -57,10 +57,6 @@ class ARModel(TimeSeriesModel):
             Method for order selection: 'pacf' (PACF cutoff) or 'aic' (information criterion)
         validation : bool
             Whether to validate input data
-        n_jobs : int
-            Number of parallel threads for ACF/PACF and MLE computation.
-            1 = sequential (default), -1 = all available cores.
-            Parallelism pays off for n_obs > ~2 000.
         """
         super().__init__()
         self.order = order
@@ -75,7 +71,7 @@ class ARModel(TimeSeriesModel):
         self._ar_process = None
         self._data_validator = DataValidator() if validation else None
         self._model_evaluator = ModelEvaluator()
-        self._acf_pacf_analyzer = ACFPACFAnalyzer()
+        self._acf_pacf_analyzer = ACFPACFAnalyzer(n_jobs=n_jobs)
         self._stationarity_analyzer = StationarityAnalyzer()
         self._order_selector = AROrderSelector(max_order, method=selection_method)
         
@@ -141,7 +137,7 @@ class ARModel(TimeSeriesModel):
                 # Default to AR(1) if selection gives 0
                 self.order = 1
         
-        # Fit the AR process (n_jobs controls ACF/PACF + MLE parallelism)
+        # Final fit; n_jobs forwarded to core ARProcess only
         self._ar_process = ARProcess(
             order=self.order,
             trend=self.trend,

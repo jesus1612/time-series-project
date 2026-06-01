@@ -1,7 +1,7 @@
 # Results feature UI components
 from shiny import ui
 from shinywidgets import output_widget
-from components.layout import create_card, create_metric_card
+from components.layout import create_card
 
 def render_results_ui() -> ui.Tag:
     """Render results step UI components"""
@@ -16,11 +16,6 @@ def render_results_ui() -> ui.Tag:
                 ui.output_ui("model_info_ui"),
                 class_="mb-4"
             ),
-            ui.div(
-                ui.tags.h5("Avisos del motor (última ejecución):"),
-                ui.output_ui("runtime_warnings_ui"),
-                class_="mb-4"
-            ),
             # Metrics
             ui.div(
                 ui.tags.h5("Métricas de evaluación:"),
@@ -28,11 +23,17 @@ def render_results_ui() -> ui.Tag:
                 class_="mb-4"
             ),
             ui.div(
-                ui.tags.h5("Tiempos de ejecución:"),
+                ui.tags.h5("Métricas de error por modelo:"),
                 ui.tags.p(
-                    "Barras interactivas (zoom). ARIMA, AR, MA y ARMA: lineal, paralelo total, warm-up Spark y distribución del DataFrame de tareas; otros modelos: lineal vs paralelo.",
+                    "MAE / RMSE / MAPE de cada ruta",
                     class_="text-muted small mb-1",
                 ),
+                ui.output_ui("model_error_metrics_cards"),
+                class_="mb-4"
+            ),
+            ui.div(
+                ui.tags.h5("Tiempos de ejecución"),
+                ui.output_ui("execution_timing_subtitle"),
                 output_widget("execution_timing_plot", height="380px"),
                 class_="mb-4"
             ),
@@ -55,14 +56,9 @@ def render_results_ui() -> ui.Tag:
                     ui.output_ui("forecast_table_ui"),
                     class_="mb-4"
                 ),
-                ui.div(
-                    ui.tags.h5("|Diferencia lineal − paralelo| por horizonte:"),
-                    output_widget("forecast_diff_horizon_plot", height="320px"),
-                    class_="mb-4",
-                ),
                 # Diagnostics
                 ui.div(
-                    ui.tags.h5("Diagnósticos del modelo (interactivos: zoom/pan):"),
+                    ui.tags.h5("Diagnósticos del modelo:"),
                     ui.div(
                         ui.div(
                             output_widget("residuals_plot", height="320px"),
@@ -88,10 +84,5 @@ def render_results_ui() -> ui.Tag:
                 ),
                 class_="mb-5"
             ),
-            ui.div(
-                ui.tags.h4("Modelo paralelo (Spark)", class_="mb-3"),
-                ui.output_ui("parallel_model_section"),
-                class_="mb-4"
-            )
         )
     )

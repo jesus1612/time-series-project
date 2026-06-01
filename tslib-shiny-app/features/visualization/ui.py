@@ -1,6 +1,6 @@
 # Visualization feature UI components
 from shiny import ui
-from components.layout import create_card, create_metric_card
+from components.layout import create_card
 
 def render_visualization_ui() -> ui.Tag:
     """Render visualization step UI components"""
@@ -35,13 +35,7 @@ def render_visualization_ui() -> ui.Tag:
                     ),
                     class_="row"
                 ),
-                ui.output_ui("acf_pacf_debug"),
                 class_="mt-4"
-            ),
-            ui.div(
-                ui.tags.h4("Notas de exploración:"),
-                ui.output_ui("exploration_notes_ui"),
-                class_="mt-4",
             ),
         )
     )

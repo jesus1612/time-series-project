@@ -325,6 +325,12 @@ class TestARMAModel:
 # Cross-model consistency tests
 # ============================================================================
 
+class TestARIMAModelNJobs:
+    def test_default_n_jobs_is_sequential(self):
+        m = ARIMAModel(order=(1, 0, 0), auto_select=False)
+        assert m.n_jobs == 1
+
+
 class TestCrossModelConsistency:
     """Verify that AR/MA/ARMA/ARIMA produce coherent results for compatible cases."""
 

@@ -6,6 +6,7 @@ matplotlib>=3.7.0
 plotly>=5.15.0
 scipy>=1.10.0
 statsmodels>=0.14.0
+pmdarima>=2.0.0
 openpyxl>=3.0.0
 # Dependencies for parallel ARIMA workflow (optional, only needed for ARIMA parallel model)
 pyarrow>=11.0.0
